@@ -16,8 +16,7 @@ Python 3.10 or newer.
 ## Credits
 
 Gneiss for the Clone Engine. EternalYoshi for the porting guide and for
-ThreeWorkTool, which is still the tool to reach for when you need to poke at an
-archive by hand.
+ThreeWorkTool
 
 ## License
 
