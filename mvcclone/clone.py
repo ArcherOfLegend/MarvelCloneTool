@@ -367,7 +367,7 @@ def _write(arc: Arc, dest: Path, final: bool) -> Path | None:
 
 
 def _log_refusals(src: Path, refused: list[Refusal], log) -> None:
-    log(f"{src.name}: {len(refused)} references would not fit, not writing an output")
+    log(f"{src.name}: {len(refused)} references don't fit")
     for r in refused[:5]:
         log(f"   {r.reason}  {r.context}")
     if len(refused) > 5:
@@ -481,8 +481,7 @@ def clone_sound(spec: CloneSpec, src: Path, log=print, write: bool = True) -> Ar
 
     if not base_sid and new_sid:
         raise ValueError(
-            f"asked for sound ID {new_sid!r} but could not find the current one "
-            f"in {src.name}")
+            f"No sound ID found in {src.name}.")
     if not base_sid:
         base_sid = new_sid = ""
 
@@ -601,7 +600,7 @@ def name_bounds(spec: CloneSpec) -> NameBounds:
 
 def max_name_length(spec: CloneSpec, log=print) -> tuple[int, str]:
     bounds = name_bounds(spec)
-    log(f"longest workable name is {bounds.maximum} characters, bound by {bounds.reason}")
+    log(f"max name length {bounds.maximum} ({bounds.reason})")
     return bounds.maximum, bounds.reason
 
 
@@ -609,30 +608,24 @@ def check_clone_name(spec: CloneSpec, ini_path: Path) -> None:
     name = spec.new_name
     if not NAME_PATTERN.match(name):
         raise ValueError(
-            f"{name!r} can only use letters and digits, starting with a letter.")
+            "Use letters and digits only, starting with a letter.")
     low = name.lower()
     if low == spec.base_name.lower():
-        raise ValueError(f"{name!r} is the base character's own codename.")
+        raise ValueError(f"{name} is the base codename.")
 
     for cid, index in existing_character_ids(ini_path).items():
         if cid.lower() == low:
-            raise ValueError(
-                f"characters.ini already has CharacterID={cid} at "
-                f"[Character{index}]. Pick a different name.")
+            raise ValueError(f"{cid} is already in Characters.ini.")
 
     for codename in vanilla_codenames(spec.game_dir):
         if codename.lower() == low:
-            raise ValueError(
-                f"{name!r} is the codename of a base character ({codename}). "
-                f"Its chr\\{codename}\\ paths would clash. Pick a different name.")
+            raise ValueError(f"{codename} is a base character codename.")
 
     chr_dir = spec.game_dir / CHR_ARCHIVE
     if chr_dir.is_dir():
         for f in chr_dir.glob("*.arc"):
             if f.name.lower().startswith(low + "_"):
-                raise ValueError(
-                    f"{f.name} is already in chr\\archive, so a {name} is installed "
-                    f"without a characters.ini entry. Remove it or pick a different name.")
+                raise ValueError(f"{f.name} already exists in chr\\archive.")
 
 
 def check_sound_id(spec: CloneSpec, ini_path: Path) -> None:
@@ -641,16 +634,12 @@ def check_sound_id(spec: CloneSpec, ini_path: Path) -> None:
         return
     for _index, cid, _base, other in character_list(ini_path):
         if other.lower() == sid.lower():
-            raise ValueError(
-                f"SoundID {sid} already belongs to {cid}. Its event audio would "
-                f"be overwritten. Pick a different one.")
+            raise ValueError(f"SoundID {sid} is used by {cid}.")
     event_root = spec.game_dir / sound_event_dir(spec.game_dir)
     if event_root.is_dir():
         for folder in event_root.iterdir():
             if folder.is_dir() and folder.name.lower() == sid.lower():
-                raise ValueError(
-                    f"{folder} already exists, so SoundID {sid} is taken. "
-                    f"Pick a different one.")
+                raise ValueError(f"SoundID {sid} is already taken.")
 
 
 def resolve_base_character(spec: CloneSpec, ini_path: Path) -> str:
@@ -673,9 +662,7 @@ def clone_sound_events(spec: CloneSpec, base_sid: str, new_sid: str, log=print
     event_root = sound_event_dir(spec.game_dir)
     src_dir = spec.game_dir / event_root / base_sid
     if not src_dir.is_dir():
-        warnings.append(
-            f"no event audio at {src_dir}."
-        )
+        warnings.append(f"no event audio at {src_dir}")
         return written, warnings
 
     for src in sorted(src_dir.rglob("*")):
@@ -688,7 +675,7 @@ def clone_sound_events(spec: CloneSpec, base_sid: str, new_sid: str, log=print
         shutil.copyfile(src, dest)
         written.append(dest)
 
-    log(f"event audio -> {len(written)} files copied from {base_sid} to {new_sid}")
+    log(f"copied {len(written)} event audio files")
     return written, warnings
 
 
@@ -745,7 +732,7 @@ def copy_ui_elements(spec: CloneSpec, log=print) -> tuple[list[Path], list[str]]
 
     library = ui_sources(spec.game_dir)
     if not library:
-        warnings.append("no ui textures found, so the select screen art needs doing by hand")
+        warnings.append("no UI textures found")
         return written, warnings
 
     for folder, template, kind in UI_OUTPUTS:
@@ -777,7 +764,7 @@ def copy_ui_elements(spec: CloneSpec, log=print) -> tuple[list[Path], list[str]]
             dest.write_bytes(data)
             written.append(dest)
 
-    log(f"{len(written)} UI textures written")
+    log(f"wrote {len(written)} UI textures")
     for w in written:
         log(f"   {w.relative_to(spec.out_dir).as_posix()}")
     return written, warnings
@@ -880,7 +867,7 @@ def run(spec: CloneSpec, log=print) -> CloneReport:
     sources = find_sources(spec.game_dir, spec.char_id, spec.sound_lang)
     if not sources:
         raise FileNotFoundError(
-            f"no archives for character {spec.char_id} under {spec.game_dir / CHR_ARCHIVE}"
+            f"No archives for {spec.char_id}."
         )
     ini_path = find_characters_ini(spec.game_dir)
     check_clone_name(spec, ini_path)
@@ -893,30 +880,26 @@ def run(spec: CloneSpec, log=print) -> CloneReport:
 
     if spec.sound_id and len(spec.sound_id) != SOUND_ID_LENGTH:
         raise ValueError(
-            f"SoundID {spec.sound_id!r} is {len(spec.sound_id)} characters. "
-            f"It has to be exactly {SOUND_ID_LENGTH}."
+            f"SoundID must be {SOUND_ID_LENGTH} characters."
         )
     if spec.sound_id and not SOUND_ID_CHARS.match(spec.sound_id):
-        raise ValueError(f"SoundID {spec.sound_id!r} can only use letters and digits.")
+        raise ValueError("SoundID must be letters and digits.")
     if spec.sound_id and spec.base_sound_id and spec.sound_id != spec.base_sound_id:
         spec.new_sound_id = spec.sound_id
-        log(f"custom sound ID: {spec.base_sound_id} becomes {spec.sound_id}")
+        log(f"sound ID {spec.base_sound_id} -> {spec.sound_id}")
     elif spec.base_sound_id:
-        log(f"sound ID {spec.base_sound_id}, shared with the base character")
+        log(f"sound ID {spec.base_sound_id} (shared)")
     check_sound_id(spec, ini_path)
     bounds = name_bounds(spec)
     size = len(spec.new_name)
     if bounds.minimum == bounds.maximum and size != bounds.maximum:
         raise ValueError(
-            f"{spec.new_name!r} is {size} characters. {spec.base_name} needs exactly "
-            f"{bounds.maximum} ({bounds.reason}).")
+            f"Name must be exactly {bounds.maximum} characters ({bounds.reason}).")
     if size > bounds.maximum:
         raise ValueError(
-            f"{spec.new_name!r} is {size} characters. "
-            f"{spec.base_name} allows at most {bounds.maximum} ({bounds.reason}). "
-            f"Pick a shorter name."
+            f"Name is too long, max {bounds.maximum} ({bounds.reason})."
         )
-    log(f"name limit for {spec.base_name} is {bounds.maximum} characters ({bounds.reason})")
+    log(f"max name length {bounds.maximum} ({bounds.reason})")
 
     spec.base_character = resolve_base_character(spec, ini_path)
     wanted = wanted_suffixes(spec)
@@ -933,16 +916,14 @@ def run(spec: CloneSpec, log=print) -> CloneReport:
         if ending is not None:
             report.arcs.append(clone_archive(spec, "ending", ending, log, write=False))
         else:
-            report.warnings.append(
-                f"no ending archive found for {spec.char_id}, so the clone has no "
-                f"arcade ending")
+            report.warnings.append(f"no ending archive for {spec.char_id}")
     except BaseException:
         _discard(report.arcs)
         raise
 
     if not report.ok:
         _discard(report.arcs)
-        report.warnings.append("nothing was written, because some references did not fit")
+        report.warnings.append("nothing written")
         return report
 
     for result in report.arcs:
@@ -961,15 +942,14 @@ def run(spec: CloneSpec, log=print) -> CloneReport:
         if m == "sound":
             looked = spec.game_dir / sound_archive_dir(spec.game_dir)
             report.warnings.append(
-                f"no voice bank at {looked}, so the clone has no sound of its own")
+                f"no voice bank at {looked}")
         else:
-            report.warnings.append(f"{spec.char_id}_{m}.arc not found, skipped")
+            report.warnings.append(f"{spec.char_id}_{m}.arc not found")
 
     kids = children_of(spec.base_name)
     if kids:
         report.warnings.append(
-            f"{spec.base_name} has a child unit ({', '.join(kids)}). Child1 is left "
-            f"empty and the child is not cloned, so set it by hand if the clone needs it.")
+            f"{spec.base_name} has a child ({', '.join(kids)}). Child1 is left empty.")
 
     if spec.include_ui:
         written, warns = copy_ui_elements(spec, log)
@@ -989,8 +969,7 @@ def run(spec: CloneSpec, log=print) -> CloneReport:
     overruns = verify_output(report, log)
     if overruns:
         report.warnings.append(
-            f"{len(overruns)} strings overran their 0x40 buffer. This clone will "
-            f"not load correctly. Use a shorter name.")
+            f"{len(overruns)} names overrun their 0x40 buffer. Use a shorter name.")
 
     return report
 
@@ -1001,25 +980,21 @@ def staged_files(spec: CloneSpec, report: CloneReport) -> list[Path]:
     missing = [f for f in files if not f.is_file()]
     if missing:
         raise FileNotFoundError(
-            f"{len(missing)} staged files are gone from the cloning folder, starting "
-            f"with {missing[0]}. Create the clone again.")
+            f"{len(missing)} staged files are missing. Create the clone again.")
     return files
 
 
 def install(spec: CloneSpec, report: CloneReport, log=print) -> list[Path]:
     if not report.ok:
-        raise ValueError("this clone was refused, so there is nothing to install")
+        raise ValueError("Nothing to install.")
 
     ini = find_characters_ini(spec.game_dir)
     if not ini.is_file():
         raise FileNotFoundError(
-            f"Characters.ini not found in {spec.game_dir}, the folders above it or "
-            f"nativePCx64. Nothing was installed.")
+            "Characters.ini not found. Nothing installed.")
     for cid, index in existing_character_ids(ini).items():
         if cid.lower() == spec.new_name.lower():
-            raise ValueError(
-                f"characters.ini already has CharacterID={cid} at [Character{index}]. "
-                f"Nothing was installed.")
+            raise ValueError(f"{cid} is already in Characters.ini. Nothing installed.")
     files = staged_files(spec, report)
 
     copied = []
@@ -1038,5 +1013,5 @@ def install(spec: CloneSpec, report: CloneReport, log=print) -> list[Path]:
     report.ini_block = build_ini_block(spec, next_character_index(ini))
     with ini.open("a", encoding="utf-8") as fh:
         fh.write("\n" + report.ini_block)
-    log("appended the characters.ini block")
+    log("updated Characters.ini")
     return copied
