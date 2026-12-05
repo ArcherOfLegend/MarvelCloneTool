@@ -15,12 +15,10 @@ from PyQt6.QtWidgets import (
 )
 
 from . import __version__, csa, msd, stqr
-from .arc import read_arc
+from .arc import read_arc_paths
 from .clone import (
-    ROSTER, CloneSpec, assist_slot_names, bgm_stream_index, bgm_stream_owners,
-    bgm_stream_plan,
-    detect_base_name, detect_sound_id, find_characters_ini,
-    find_sources, install, max_name_length, run,
+    NAME_PATTERN, ROSTER, SOUND_ID_CHARS, SOUND_ID_PATTERN, CloneSpec,
+    assist_slot_names, bgm_stream_index, bgm_stream_owners, bgm_stream_plan,
     character_list, codename_from_paths, find_characters_ini, find_sources,
     install, name_bounds, run,
 )
