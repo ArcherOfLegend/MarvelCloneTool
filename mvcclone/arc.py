@@ -12,7 +12,6 @@ FLAG_MASK = 0xE0000000
 
 
 def jamcrc(data: bytes) -> int:
-    """CRC32 with an inverted output. MT Framework hashes extensions this way."""
     return (~zlib.crc32(data)) & 0xFFFFFFFF
 
 
@@ -55,8 +54,6 @@ CLASS_BY_HASH = {
 
 
 def ext_for_hash(h: int) -> str:
-    """Real extension if the class is known, otherwise a hex placeholder that
-    survives a repack."""
     return EXT_BY_HASH.get(h) or EXT_BY_HASH.get(h & 0x7FFFFFFF) or f"{h:08x}"
 
 
@@ -86,6 +83,9 @@ class ArcEntry:
     flags: int
     offset: int
     data: bytes = b""    # decompressed payload, filled by read_arc
+    stored: bytes | None = field(default=None, repr=False)
+    original: bytes | None = field(default=None, repr=False)
+    compressed: bool = True   # False for entries the archive keeps uncompressed
 
     @property
     def ext(self) -> str:
@@ -110,8 +110,9 @@ class Arc:
         return self.path_len + 16
 
 
-def _plausible(raw: bytes, count: int, path_len: int, pad: int) -> bool:
-    """Check whether a candidate layout produces sane offsets and sizes."""
+def _plausible(raw: bytes, count: int, path_len: int, pad: int,
+               total: int | None = None) -> bool:
+    total = len(raw) if total is None else total
     entry_size = path_len + 16
     start = 8 + pad
     if start + count * entry_size > len(raw):
@@ -126,11 +127,19 @@ def _plausible(raw: bytes, count: int, path_len: int, pad: int) -> bool:
         if text and not all(32 <= b < 127 for b in text):
             return False
         _h, csize, dsize_flags, data_off = struct.unpack_from("<IIII", blob, path_len)
-        if data_off < start or data_off > len(raw):
+        if data_off < start or data_off > total:
             return False
-        if csize > len(raw) or (dsize_flags & SIZE_MASK) > 0x10000000:
+        if csize > total or (dsize_flags & SIZE_MASK) > 0x10000000:
             return False
     return True
+
+
+def _layout(raw: bytes, count: int, total: int | None = None) -> tuple[int, int] | None:
+    for pad in (0, 4):
+        for path_len in (64, 128):
+            if _plausible(raw, count, path_len, pad, total):
+                return pad, path_len
+    return None
 
 
 def read_arc(path: str | Path) -> Arc:
@@ -141,14 +150,7 @@ def read_arc(path: str | Path) -> Arc:
 
     version, count = struct.unpack_from("<HH", raw, 4)
 
-    layout = None
-    for pad in (0, 4):
-        for path_len in (64, 128):
-            if _plausible(raw, count, path_len, pad):
-                layout = (pad, path_len)
-                break
-        if layout:
-            break
+    layout = _layout(raw, count)
     if layout is None:
         raise ValueError(
             f"{path.name}: could not work out the entry layout. "
@@ -168,8 +170,10 @@ def read_arc(path: str | Path) -> Arc:
         payload = raw[data_off:data_off + csize]
         try:
             data = zlib.decompress(payload)
+            compressed = True
         except zlib.error:
             data = payload
+            compressed = False
         arc.entries.append(ArcEntry(
             path=name,
             ext_hash=ext_hash,
@@ -178,6 +182,9 @@ def read_arc(path: str | Path) -> Arc:
             flags=dsize_flags & FLAG_MASK,
             offset=data_off,
             data=data,
+            stored=payload,
+            original=data,
+            compressed=compressed,
         ))
     if arc.entries:
         arc.data_start = min(e.offset for e in arc.entries)
@@ -199,7 +206,14 @@ def write_arc(arc: Arc, out_path: str | Path, compress: bool = True) -> Path:
     header += b"\x00" * arc.header_pad
 
     for e in arc.entries:
-        payload = zlib.compress(e.data, 9) if compress else e.data
+        if not compress:
+            payload = e.data
+        elif e.stored is not None and e.original is not None and e.data == e.original:
+            payload = e.stored
+        elif e.compressed:
+            payload = zlib.compress(e.data, 9)
+        else:
+            payload = e.data
         name = e.path.encode("ascii")
         if len(name) >= arc.path_len:
             raise ValueError(
@@ -220,6 +234,29 @@ def write_arc(arc: Arc, out_path: str | Path, compress: bool = True) -> Path:
         for b in blobs:
             fh.write(b)
     return out_path
+
+
+def read_arc_paths(path: str | Path) -> list[str]:
+    """Internal paths only, read from the header without touching any payload."""
+    path = Path(path)
+    total = path.stat().st_size
+    with path.open("rb") as fh:
+        head = fh.read(8)
+        if head[:4] != MAGIC or len(head) < 8:
+            raise ValueError(f"{path.name}: not an ARC")
+        count = struct.unpack_from("<H", head, 6)[0]
+        fh.seek(0)
+        raw = fh.read(8 + 4 + count * (128 + 16))
+    layout = _layout(raw, count, total)
+    if layout is None:
+        raise ValueError(f"{path.name}: could not work out the entry layout")
+    pad, path_len = layout
+    base, size = 8 + pad, path_len + 16
+    return [
+        raw[base + i * size:base + i * size + path_len].split(b"\x00", 1)[0]
+        .decode("ascii", "replace")
+        for i in range(count)
+    ]
 
 
 def unpack(arc: Arc, out_dir: str | Path) -> list[Path]:

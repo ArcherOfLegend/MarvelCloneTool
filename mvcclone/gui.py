@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import sys
 import tempfile
+import traceback
 from pathlib import Path
 
 from PyQt6.QtCore import Qt, QThread, QUrl, pyqtSignal
@@ -20,6 +21,8 @@ from .clone import (
     bgm_stream_plan,
     detect_base_name, detect_sound_id, find_characters_ini,
     find_sources, install, max_name_length, run,
+    character_list, codename_from_paths, find_characters_ini, find_sources,
+    install, name_bounds, run,
 )
 
 
@@ -44,22 +47,29 @@ class Window(QMainWindow):
         super().__init__()
         self.setWindowTitle(f"Clone Engine character porter {__version__}")
         self.resize(1150, 780)
-        self.job: Job | None = None
+        self._jobs: list[Job] = []
         self.name_limit = 0
+        self.name_min = 0
         self.characters_ini = ""
         self.report = None
         self.spec: CloneSpec | None = None
+        self.staged_key = ""            # the form as it was when the clone was staged
+        self._detecting = False
+        self._detect_token = 0
+        self._detect_key: tuple[str, str] | None = None
+        self._last_game_dir = None
 
         self.game_dir = QLineEdit()
         self.game_dir.setPlaceholderText(r"E:\ULTIMATE MARVEL VS. CAPCOM 3")
         pick_game = QPushButton("Browse")
         pick_game.clicked.connect(lambda: self._pick_dir(self.game_dir, "Game install"))
-        self.game_dir.editingFinished.connect(self.detect_name)
-        self.game_dir.editingFinished.connect(self.refresh_assist_names)
+        self.game_dir.editingFinished.connect(self.game_dir_changed)
+        self.game_dir.textChanged.connect(self.refresh_buttons)
 
         self.out_dir = QLineEdit(str(Path(tempfile.gettempdir()) / "mvcclone_out"))
         pick_out = QPushButton("Browse")
         pick_out.clicked.connect(lambda: self._pick_dir(self.out_dir, "Staging folder"))
+        self.out_dir.textChanged.connect(self.refresh_buttons)
 
         self.char_id = QComboBox()
         self.char_id.setEditable(True)
@@ -70,6 +80,7 @@ class Window(QMainWindow):
         self.char_id.lineEdit().setPlaceholderText("Type a character ID or pick one from the list")
         self.char_id.currentIndexChanged.connect(self.detect_name)
         self.char_id.lineEdit().editingFinished.connect(self.detect_name)
+        self.char_id.currentTextChanged.connect(self.refresh_buttons)
         detect = QPushButton("Read name")
         detect.clicked.connect(self.detect_name)
 
@@ -89,8 +100,6 @@ class Window(QMainWindow):
         self.sound_id.setToolTip(
             "Leave as detected to share the base character's voice. Type a "
             "different three letter ID to give the clone its own sound bank.")
-        # Costume arcs run contiguously from 00, so a count says everything a
-        # list would. Read name sets this to however many the character has.
         self.costumes = QSpinBox()
         self.costumes.setRange(1, 16)
         self.costumes.setValue(8)
@@ -111,6 +120,9 @@ class Window(QMainWindow):
             "Off by default. The costume arcs already carry per-costume UI. "
             "Only turn this on if the game asks for a numbered texture that "
             "does not exist.")
+        for box in (self.want_sound, self.want_ui, self.underscores, self.ui_255,
+                    self.fan_out):
+            box.toggled.connect(self.refresh_buttons)
 
         form = QFormLayout()
         form.addRow("Game install", self._row(self.game_dir, pick_game))
@@ -138,8 +150,8 @@ class Window(QMainWindow):
         self.install_btn = QPushButton("Install into the game")
         self.install_btn.setEnabled(False)
         self.install_btn.clicked.connect(self.install_clone)
-        self.install_btn.setToolTip("Copies the staged files over and appends "
-                                    "characters.ini, backing it up first.")
+        self.install_btn.setToolTip("Copies what Create clone staged into the game "
+                                    "and appends characters.ini, backing it up first.")
 
         self.open_btn = QPushButton("Open cloning folder")
         self.open_btn.clicked.connect(self.open_out_dir)
@@ -210,9 +222,6 @@ class Window(QMainWindow):
         self.bgm_filter = QLineEdit()
         self.bgm_filter.setPlaceholderText("Filter")
         self.bgm_filter.textChanged.connect(self.filter_bgm)
-
-        # A clone gets its music from a stream named after its CharacterID, so
-        # offer the characters directly rather than making you type the path.
         self.bgm_char = QComboBox()
         self.bgm_char.currentIndexChanged.connect(self.select_bgm_character)
 
@@ -242,7 +251,6 @@ class Window(QMainWindow):
         return box
 
     def select_bgm_character(self):
-        """Jump the list to that character's stream and show its current track."""
         cid = self.bgm_char.currentData()
         if not cid:
             return
@@ -263,8 +271,6 @@ class Window(QMainWindow):
         return hints
 
     def load_bgm_characters(self, table):
-        # Every playable character, including the ones whose stream does not
-        # exist yet. Those are the whole point of the picker.
         keep = self.bgm_char.currentData()
         self.bgm_char.clear()
         for slot, cid in bgm_stream_plan(self.bgm_hints()):
@@ -277,13 +283,6 @@ class Window(QMainWindow):
             self.bgm_char.setCurrentIndex(max(0, self.bgm_char.findData(keep)))
 
     def set_bgm_for_character(self):
-        """
-        Put a track on the character's own stream.
-
-        The engine goes by position, not by the path, so appending gives the
-        track to whichever character owns the next free index. It has to be
-        written at 109 + the character's place in Characters.ini.
-        """
         cid = self.bgm_char.currentData()
         if not cid:
             return
@@ -296,15 +295,28 @@ class Window(QMainWindow):
             self.bgm_note.setText("Give the track a path.")
             return
 
-        table = stqr.parse(src.read_bytes())
+        try:
+            table = stqr.parse(src.read_bytes())
+        except OSError as exc:
+            self.bgm_note.setText(f"Could not read {src.name}. {exc}")
+            return
         index = bgm_stream_index(self.bgm_hints(), cid)
         if table is None or index < 0:
             self.bgm_note.setText(f"Could not work out a stream for {cid}.")
             return
+        try:
+            track.encode("ascii")
+        except UnicodeEncodeError:
+            self.bgm_note.setText("Track paths have to be plain ASCII.")
+            return
 
         filled = table.set_path(index, track)
         dest = beside(src)
-        dest.write_bytes(table.build())
+        try:
+            dest.write_bytes(table.build())
+        except OSError as exc:
+            self.bgm_note.setText(f"Could not write {dest.name}. {exc}")
+            return
 
         self.bgm_src.setText(str(dest))
         self.show_bgm_entries(table)
@@ -406,34 +418,22 @@ class Window(QMainWindow):
         return box
 
     def show_assist_slots(self, names, defs):
-        # The slot index is the character ID. 0 to 51 is the base roster,
-        # 52 to 59 the game's own children, and Characters.ini [CharacterN]
-        # is slot 59 + N.
-        # The Clone tab's install path may be empty, so fall back to walking up
-        # from the tables themselves. They sit in nativePCx64/CloneEngine.
-        # Remember where it was found. After a write the table paths point at
-        # the output folder, which has no Characters.ini above it.
         hints = [self.characters_ini, self.csa_src.text().strip(),
                  self.amsg_src.text().strip(), self.game_dir.text().strip()]
         found = find_characters_ini(*[h for h in hints if h])
         if found.is_file():
             self.characters_ini = str(found)
-        # Uncapped: characters past the end of the table have to appear too,
-        # and the cap is what was hiding Sagt, Heisn and the rest.
         roster = assist_slot_names([found], 10 ** 6)
 
         self.assist_list.blockSignals(True)
         self.assist_list.clear()
         for i, slot in enumerate(defs.slots):
-            labels = [names.messages[a.name1 - 1] for a in slot
-                      if 0 < a.name1 <= len(names.messages)]
+            labels = [names.get(a.name1) for a in slot if names.get(a.name1)]
             row = QTreeWidgetItem(
                 [str(i), roster.get(i, ""), " / ".join(labels) or "empty"])
             row.setTextAlignment(0, Qt.AlignmentFlag.AlignRight
                                  | Qt.AlignmentFlag.AlignVCenter)
             self.assist_list.addTopLevelItem(row)
-        # Characters whose slot is past the end of the table have no row yet.
-        # Without one they are simply missing from the list.
         for slot, cid in sorted(roster.items()):
             if slot >= len(defs.slots):
                 row = QTreeWidgetItem([str(slot), cid, "no slot yet"])
@@ -479,7 +479,6 @@ class Window(QMainWindow):
                 return
 
     def current_assist_slot(self) -> int:
-        """The slot number from the row, which may be past the table's end."""
         item = self.assist_list.currentItem()
         if item is not None and item.text(0).isdigit():
             return int(item.text(0))
@@ -489,8 +488,6 @@ class Window(QMainWindow):
         names, defs, _m, _c = self.assist_tables()
         if names is None or defs is None:
             return
-        # The list is longer than the table now, because characters past its
-        # end get a row too, so only build it when it is actually empty.
         if self.assist_list.topLevelItemCount() == 0:
             self.show_assist_slots(names, defs)
         self.assist_btn.setEnabled(True)
@@ -499,8 +496,8 @@ class Window(QMainWindow):
         slot = defs.slots[index] if index < len(defs.slots) else []
         for row, (name1, name2, kind, direction) in enumerate(self.assist_rows):
             assist = slot[row] if row < len(slot) else csa.Assist()
-            name1.setText(names.messages[assist.name1 - 1] if assist.name1 else "")
-            name2.setText(names.messages[assist.name2 - 1] if assist.name2 else "")
+            name1.setText(names.get(assist.name1))
+            name2.setText(names.get(assist.name2))
             kind.setCurrentIndex(max(0, kind.findData(assist.type)))
             direction.setCurrentIndex(max(0, direction.findData(assist.direction)))
 
@@ -526,7 +523,11 @@ class Window(QMainWindow):
         if not chosen:
             return
         self.bgm_src.setText(chosen)
-        table = stqr.parse(Path(chosen).read_bytes())
+        try:
+            table = stqr.parse(Path(chosen).read_bytes())
+        except OSError as exc:
+            self.bgm_note.setText(f"Could not read it. {exc}")
+            return
         if table is None:
             self.bgm_note.setText("Not a stream table this tool reads.")
             return
@@ -540,25 +541,31 @@ class Window(QMainWindow):
             return
 
         assists = []
-        for name1, name2, kind, direction in self.assist_rows:
-            top, bottom = name1.text().strip(), name2.text().strip()
-            if not top and not bottom:
-                assists.append(csa.Assist())
-                continue
-            assists.append(csa.Assist(
-                names.add(top) if top else 0,
-                names.add(bottom) if bottom else 0,
-                kind.currentData(), direction.currentData()))
+        try:
+            for name1, name2, kind, direction in self.assist_rows:
+                top, bottom = name1.text().strip(), name2.text().strip()
+                if not top and not bottom:
+                    assists.append(csa.Assist())
+                    continue
+                assists.append(csa.Assist(
+                    names.find_or_add(top) if top else 0,
+                    names.find_or_add(bottom) if bottom else 0,
+                    kind.currentData(), direction.currentData()))
+        except ValueError as exc:
+            self.assist_note.setText(f"Not written. {exc}")
+            return
 
         index = self.current_assist_slot()
         defs.set_slot(index, assists)
 
         csa_out, msg_out = beside(csa_path), beside(msg_path)
-        csa_out.write_bytes(defs.build())
-        msg_out.write_bytes(names.build())
+        try:
+            csa_out.write_bytes(defs.build())
+            msg_out.write_bytes(names.build())
+        except OSError as exc:
+            self.assist_note.setText(f"Could not write the tables. {exc}")
+            return
 
-        # Carry on from what was just written, otherwise the next edit reloads
-        # the untouched source and the change appears to vanish.
         self.csa_src.setText(str(csa_out))
         self.amsg_src.setText(str(msg_out))
 
@@ -587,20 +594,64 @@ class Window(QMainWindow):
         chosen = QFileDialog.getExistingDirectory(self, caption, target.text() or "")
         if chosen:
             target.setText(chosen)
-            self.load_assist_slot()
+            if target is self.game_dir:
+                self.game_dir_changed()
 
-    def _busy(self, on: bool):
-        for b in (self.stage_btn,):
-            b.setEnabled(not on)
+    def game_dir_changed(self):
+        game = self.game_dir.text().strip()
+        if game == self._last_game_dir:
+            return
+        self._last_game_dir = game
+        self.characters_ini = ""
+        self.refresh_roster()
+        self.detect_name()
+        self.refresh_assist_names()
 
-    def _start(self, fn, on_done):
-        self._busy(True)
-        self.job = Job(fn)
-        self.job.log.connect(self.console.appendPlainText)
-        self.job.done.connect(on_done)
-        self.job.failed.connect(self.show_error)
-        self.job.finished.connect(lambda: self._busy(False))
-        self.job.start()
+    def refresh_roster(self):
+        game = self.game_dir.text().strip()
+        clones = []
+        if game and Path(game).is_dir():
+            ini = find_characters_ini(game)
+            if ini.is_file():
+                clones = character_list(ini)
+
+        keep = self.char_id.currentText()
+        self.char_id.blockSignals(True)
+        self.char_id.clear()
+        for cid, label in ROSTER:
+            self.char_id.addItem(f"{cid} - {label}", cid)
+        for _index, cid, base, sid in clones:
+            kind = "clone" if sid else "child clone"
+            self.char_id.addItem(f"{cid} - {kind} of {base or 'unknown'}", cid)
+        self.char_id.setCurrentIndex(-1)
+        self.char_id.setCurrentText(keep)
+        self.char_id.blockSignals(False)
+
+    # jobs
+
+    def busy(self) -> bool:
+        return bool(self._jobs)
+
+    def _refresh_busy(self):
+        busy = self.busy()
+        self.stage_btn.setEnabled(not busy and not self.blocker())
+        self.install_btn.setEnabled(
+            not busy and self.report is not None and self.report.ok)
+
+    def _start(self, fn, on_done, on_failed=None):
+        job = Job(fn)
+        job.log.connect(self.console.appendPlainText)
+        job.done.connect(on_done)
+        job.failed.connect(on_failed or self.show_error)
+        job.finished.connect(lambda j=job: self._job_finished(j))
+        self._jobs.append(job)
+        self._refresh_busy()
+        job.start()
+
+    def _job_finished(self, job):
+        if job in self._jobs:
+            self._jobs.remove(job)
+        self._refresh_busy()
 
     def show_error(self, message: str):
         self.note.setText(message)
@@ -622,6 +673,9 @@ class Window(QMainWindow):
             ui_255=self.ui_255.isChecked(),
         )
 
+    def spec_key(self) -> str:
+        return repr(self.build_spec())
+
     def costume_slots(self) -> list[str]:
         return [f"{i:02d}" for i in range(self.costumes.value())]
 
@@ -630,7 +684,6 @@ class Window(QMainWindow):
         self.colour_count.setText(f"NumColors={len(slots)}, {slots[0]} to {slots[-1]}")
 
     def normalise_char_id(self):
-        """Show the full '0033 - Iron Man' label whatever was typed."""
         cid = self.char_id_value()
         for index in range(self.char_id.count()):
             if self.char_id.itemData(index) == cid:
@@ -643,56 +696,58 @@ class Window(QMainWindow):
             self.char_id.setCurrentText(cid)
 
     def char_id_value(self) -> str:
-        """
-        The numeric ID, however it was entered.
-
-        The field accepts a pick from the list, a bare "26", or a full
-        "0026 - Spider Man" typed by hand, so take the leading token and pad it
-        out to the four digits the archive filenames use.
-        """
         token = self.char_id.currentText().strip().split(" ")[0]
         if token.isdigit():
             return token.zfill(4)
         return token
 
     def blocker(self) -> str:
-        """Why the clone cannot be staged yet, or empty if it can."""
         if not Path(self.game_dir.text().strip() or ".").is_dir():
             return "Point at your game install."
         if not self.char_id_value():
             return "Type a character ID or pick one from the drop-down."
+        if self._detecting:
+            return "Reading the character's archives."
         if not self.base_name.text().strip():
             return "No codename yet. Check the ID matches archives in chr/archive."
-        if not self.new_name.text().strip():
+        new = self.new_name.text().strip()
+        if not new:
             return "Give the clone a name."
+        if not NAME_PATTERN.match(new):
+            return "Clone names use letters and digits only, starting with a letter."
         sid = self.sound_id.text().strip()
         if sid and len(sid) != 3:
             return f"Sound ID is {len(sid)} characters, it has to be 3."
-        if self.name_limit and len(self.new_name.text().strip()) > self.name_limit:
-            return f"Clone name is longer than {self.name_limit} characters."
+        if sid and not SOUND_ID_CHARS.match(sid):
+            return "Sound ID uses letters and digits only."
+        if self.name_limit:
+            if self.name_min == self.name_limit and len(new) != self.name_limit:
+                return f"This character needs a name of exactly {self.name_limit} characters."
+            if len(new) > self.name_limit:
+                return f"Clone name is longer than {self.name_limit} characters."
         return ""
 
     def refresh_buttons(self):
-        # An edit makes a previous run stale.
-        if self.report is not None and self.spec is not None:
-            if (self.spec.new_name != self.new_name.text().strip()
-                    or self.spec.sound_id != self.sound_id.text().strip()
-                    or self.spec.base_name != self.base_name.text().strip()):
-                self.report = None
-                self.install_btn.setEnabled(False)
+        # Any edit after staging makes that staging stale.
+        if self.report is not None and self.staged_key != self.spec_key():
+            self.report = None
 
         why = self.blocker()
-        self.stage_btn.setEnabled(not why)
         if why:
             self.note.setText(why)
         else:
             self.update_length_note()
+        self._refresh_busy()
 
     def update_length_note(self):
         base, new = self.base_name.text().strip(), self.new_name.text().strip()
         if not base or not new:
             return
-        if self.name_limit:
+        if self.name_limit and self.name_min == self.name_limit:
+            self.note.setText(
+                f"{len(new)} characters. A packed field in {base}'s files means the "
+                f"name has to be exactly {self.name_limit}.")
+        elif self.name_limit:
             over = len(new) - self.name_limit
             if over > 0:
                 self.note.setText(
@@ -713,79 +768,94 @@ class Window(QMainWindow):
 
     def detect_name(self):
         self.normalise_char_id()
-        if not self.char_id_value():
+        cid = self.char_id_value()
+        game = self.game_dir.text().strip()
+        if not cid or not game or not Path(game).is_dir():
             self.refresh_buttons()
             return
 
-        # Anything on screen belongs to the previous character.
+        key = (game, cid)
+        if self._detecting and key == self._detect_key:
+            return
+        self._detect_key = key
+        self._detect_token += 1
+        token = self._detect_token
+
         self.base_name.clear()
         self.name_limit = 0
-        self.characters_ini = ""
-        self.new_name.setMaxLength(32767)
-        self.install_btn.setEnabled(False)
+        self.name_min = 0
         self.report = None
+        self._detecting = True
+        self.refresh_buttons()
 
         spec = self.build_spec()
-        try:
-            sources = find_sources(spec.game_dir, spec.char_id, spec.sound_lang)
-        except Exception as exc:
-            self.console.appendPlainText(f"could not read the install: {exc}")
+        self._start(
+            lambda _log: detect_character(spec),
+            lambda found, t=token: self.show_detection(t, found),
+            lambda message, t=token: self.detection_failed(t, message),
+        )
+
+    def detection_failed(self, token: int, message: str):
+        if token != self._detect_token:
+            return
+        self._detecting = False
+        self.console.appendPlainText(f"could not read the install: {message}")
+        self.refresh_buttons()
+
+    def show_detection(self, token: int, found: dict):
+        # A newer pick started while this one was reading. Its result wins.
+        if token != self._detect_token:
+            return
+        self._detecting = False
+        cid = found["char_id"]
+
+        if found["pick"] is None:
+            self.console.appendPlainText(f"no archives for {cid} under that install")
             self.refresh_buttons()
             return
-        pick = sources.get("cmn") or next(iter(sources.values()), None)
-        if pick is None:
-            self.console.appendPlainText(
-                f"no archives for {spec.char_id} under that install")
-            self.refresh_buttons()
-            return
-        numbered = sorted(k for k in sources if k.isdigit())
+
+        numbered = found["costumes"]
         if numbered:
             self.costumes.setValue(min(len(numbered), self.costumes.maximum()))
             self.console.appendPlainText(
                 f"found {len(numbered)} costume arcs, {numbered[0]} to {numbered[-1]}")
 
-        snd = sources.get("sound")
-        if snd is not None:
-            sid = detect_sound_id(read_arc(snd))
-            if sid:
-                self.sound_id.setText(sid)
-                self.console.appendPlainText(f"sound ID is {sid}")
+        if found["sound_id"]:
+            self.sound_id.setText(found["sound_id"])
+            self.console.appendPlainText(f"sound ID is {found['sound_id']}")
 
-        name = detect_base_name(read_arc(pick))
-        if name:
-            self.base_name.setText(name)
-            self.console.appendPlainText(f"{pick.name} says the character ID is {name}")
-        else:
-            self.console.appendPlainText(f"could not read a codename out of {pick.name}")
+        name = found["name"]
+        if not name:
+            self.console.appendPlainText(f"could not read a codename out of {found['pick']}")
             self.refresh_buttons()
             return
+        self.base_name.setText(name)
+        self.console.appendPlainText(f"{found['pick']} says the character ID is {name}")
 
-        # Needs the codename: an empty base name measures nothing and returns 0,
-        # and a zero max length locks the field.
-        try:
-            self.name_limit, bound = max_name_length(
-                self.build_spec(), log=lambda _m: None)
-        except Exception as exc:
-            self.name_limit = 0
-            self.console.appendPlainText(f"could not work out the name limit: {exc}")
-            return
-
-        if self.name_limit > 0:
-            self.new_name.setMaxLength(self.name_limit)
-            self.console.appendPlainText(
-                f"name limit is {self.name_limit} characters ({bound})")
+        bounds = found["bounds"]
+        if bounds is not None and bounds.maximum > 0:
+            self.name_limit, self.name_min = bounds.maximum, bounds.minimum
+            if bounds.minimum == bounds.maximum:
+                self.console.appendPlainText(
+                    f"the name has to be exactly {bounds.maximum} characters ({bounds.reason})")
+            else:
+                self.console.appendPlainText(
+                    f"name limit is {bounds.maximum} characters ({bounds.reason})")
+        elif found["error"]:
+            self.console.appendPlainText(found["error"])
         else:
-            self.console.appendPlainText(
-                "name limit came out as zero, leaving the field open")
+            self.console.appendPlainText("name limit came out as zero, leaving it open")
         self.refresh_buttons()
 
     def stage(self):
-        spec = self.build_spec()
         why = self.blocker()
-        if why:
-            self.note.setText(why)
+        if why or self.busy():
+            self.note.setText(why or "Wait for the current job to finish.")
             return
+        spec = self.build_spec()
         self.spec = spec
+        self.staged_key = self.spec_key()
+        self.report = None
         self.console.clear()
         self._start(lambda log: run(spec, log), self.show_stage)
 
@@ -799,22 +869,19 @@ class Window(QMainWindow):
             self.note.setText(
                 f"Staged. {total} references rewritten across {len(report.arcs)} archives. "
             )
-            self.install_btn.setEnabled(True)
+            self.console.appendPlainText("\ncharacters.ini block:\n" + report.ini_block)
         else:
             self.note.setText(
-                f"{report.total_refusals} references would not fit. "
+                f"{report.total_refusals} references would not fit, so nothing was written."
             )
-            self.install_btn.setEnabled(False)
             for a in report.arcs:
                 for r in a.refused:
                     self.console.appendPlainText(
                         f"refused {a.label} 0x{r.offset:X}: {r.reason}"
                     )
 
-        self.console.appendPlainText("\ncharacters.ini block:\n" + report.ini_block)
-
     def install_clone(self):
-        if not (self.spec and self.report):
+        if not (self.spec and self.report and self.report.ok) or self.busy():
             return
         answer = QMessageBox.question(
             self, "Install",
@@ -822,23 +889,73 @@ class Window(QMainWindow):
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        self._start(
-            lambda log: install(self.spec, self.report, log),
-            lambda copied: self.note.setText(f"Installed {len(copied)} files."),
-        )
+        spec, report = self.spec, self.report
+        self._start(lambda log: install(spec, report, log), self.show_install)
+
+    def show_install(self, copied):
+        # Installed once. Staging again is the only way to enable it a second time.
+        self.report = None
+        self.note.setText(f"Installed {len(copied)} files.")
+
+
+def detect_character(spec: CloneSpec) -> dict:
+    found = {"char_id": spec.char_id, "pick": None, "costumes": [], "sound_id": "",
+             "name": None, "bounds": None, "error": ""}
+    sources = find_sources(spec.game_dir, spec.char_id, spec.sound_lang)
+    pick = sources.get("cmn") or next(
+        (path for suffix, path in sources.items() if suffix != "sound"), None)
+    if pick is None:
+        return found
+    found["pick"] = pick.name
+    found["costumes"] = sorted(k for k in sources if k.isdigit())
+
+    if "sound" in sources:
+        for path in read_arc_paths(sources["sound"]):
+            m = SOUND_ID_PATTERN.search(path)
+            if m:
+                found["sound_id"] = m.group(1)
+                break
+    name = codename_from_paths(read_arc_paths(pick))
+    found["name"] = name
+    if not name:
+        return found
+
+    spec.base_name = name
+    spec.costumes = found["costumes"]
+    try:
+        found["bounds"] = name_bounds(spec)
+    except Exception as exc:
+        found["error"] = f"could not work out the name limit: {exc}"
+    return found
 
 
 def beside(src: Path) -> Path:
-    """<name>_New next to the source, without stacking _New_New on a rewrite."""
     stem = src.stem
     while stem.endswith("_New"):
         stem = stem[:-4]
     return src.with_name(f"{stem}_New{src.suffix}")
 
 
+def install_excepthook(window: Window):
+    def hook(kind, value, tb):
+        details = "".join(traceback.format_exception(kind, value, tb))
+        if sys.stderr is not None:     # None in the windowed build
+            sys.stderr.write(details)
+        try:
+            window.console.appendPlainText(details)
+            QMessageBox.critical(
+                window, "Unexpected error",
+                f"{kind.__name__}: {value}\n\nThe full traceback is in the log.")
+        except Exception:
+            pass
+
+    sys.excepthook = hook
+
+
 def main():
     app = QApplication(sys.argv)
     win = Window()
+    install_excepthook(win)
     win.show()
     sys.exit(app.exec())
 

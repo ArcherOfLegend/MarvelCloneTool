@@ -1,3 +1,4 @@
+import os
 import shutil
 import sys
 import tempfile
@@ -15,6 +16,22 @@ from mvcclone.rename import replace
 BASE = "IronMan"
 failures = []
 
+FIXTURES = Path(os.environ["MVC_FIXTURES"]) if os.environ.get("MVC_FIXTURES") else None
+up = FIXTURES if FIXTURES is not None else Path(tempfile.mkdtemp(prefix="no_fixtures_"))
+missing_fixtures: set[str] = set()
+
+
+def have(*names):
+    gone = [n for n in names if not (up / n).is_file()]
+    if gone:
+        missing_fixtures.update(gone)
+        print(f"  SKIP  needs {', '.join(gone)}")
+    return not gone
+
+
+def quiet(_message):
+    pass
+
 
 def check(label, condition, detail=""):
     if condition:
@@ -25,11 +42,6 @@ def check(label, condition, detail=""):
 
 
 def make_bank(paths, magic=b"SBKR"):
-    """A minimal but genuine sound bank: header, [path\\0][payload] records, trailer.
-
-    Matches the real layout measured off Iron Man's: a fixed header, records whose
-    stride tracks the string length, and no offset table anywhere.
-    """
     header = magic + b"\x04\x00\x00\x00" + bytes(36)
     body = b""
     for path in paths:
@@ -59,7 +71,6 @@ def build_install(root: Path):
                  padded(r"\IronMan\shot\x", 40) + b"ClassIronManThing\x00"),
     ]
     costume = [
-        # the per-costume UI textures a real costume arc carries
         ArcEntry(r"ui\game\ga_hp_f\f_IronMan00_BM_HQ_NOMIP", hash_for_ext("tex"),
                  0, 0, 0, 0, b"FACE"),
         ArcEntry(r"ui\game\ga_hp_fb\fb_IronMan00_BM_HQ_NOMIP", hash_for_ext("tex"),
@@ -76,7 +87,6 @@ def build_install(root: Path):
                  hash_for_ext("tex"), 0, 0, 0, 0, b"SIL"),
         ArcEntry(r"ui\chs\chs_b1p\chs_as_n\n_IronMan_BM_HQ_NOMIP_typeB_other",
                  hash_for_ext("tex"), 0, 0, 0, 0, b"NAME"),
-        # the one the guide never mentions, whose absence is a fatal error
         ArcEntry(r"ui\game\ga_hp_f\f_IronMan00_BM_HQ_NOMIP",
                  hash_for_ext("tex"), 0, 0, 0, 0, b"FACE0"),
         ArcEntry(r"ui\game\ga_hp_f\f_IronMan01_BM_HQ_NOMIP",
@@ -128,9 +138,6 @@ def main():
         check(f"{name} keeps 64 bytes", len(out.data) == len(src), f"got {len(out.data)}")
 
     print("\nclone at several name lengths")
-    # Sound banks get rebuilt rather than patched, so any length works until the
-    # path field or a non-bank field runs out. Past that the name is rejected
-    # up front rather than producing a half-renamed clone.
     for name, expect_ok in (("PwrSuit", True), ("Bob", True), ("IronManJr", True),
                             ("SuperLongExtendedSuitNameHere", False)):
         out_dir = Path(tempfile.mkdtemp(prefix=f"out_{name}_"))
@@ -150,7 +157,6 @@ def main():
         cloned = read_arc(out_dir / "nativePCx64/chr/archive" / f"{name}_cmn.arc")
         check(f"{name} payload size held",
               len(cloned.entries[0].data) == len(originals[0].data))
-        # Not "BASE is absent" — a name like IronManJr legitimately contains it.
         check(f"{name} paths renamed",
               all(name in e.path for e in cloned.entries if "\\" in e.path))
         check(f"{name} new name in payload",
@@ -163,7 +169,6 @@ def main():
         voice = out_dir / "nativePCx64/sound/se/chr/archive" / f"{name}.arc"
         check(f"{name} sound arc written", voice.is_file())
         if voice.is_file():
-            # Rebuilt, not copied. The engine asks for the clone's own folder.
             voice_paths = [e.path for e in read_arc(voice).entries]
             check(f"{name} voice bank folder renamed",
                   all(f"chr\\{name}\\" in p for p in voice_paths),
@@ -174,13 +179,10 @@ def main():
         check(f"{name} select screen name plate written",
               (out_dir / "nativePCx64/ui/chs/chs_b1p/chs_as_n"
                / f"n_{name}_BM_HQ_NOMIP_typeB_other.tex").is_file())
-        # Per-costume UI lives inside the costume arcs, so the check is that
-        # cloning the arc renamed those entries, not that loose files appeared.
         costume_arc = read_arc(out_dir / "nativePCx64/chr/archive" / f"{name}_00.arc")
         ui_entries = [e.path for e in costume_arc.entries
                       if e.path.lower().startswith("ui")]
         check(f"{name} costume arc carries UI", len(ui_entries) == 3, str(ui_entries))
-        # Not "BASE is absent": IronManJr legitimately contains it.
         check(f"{name} costume UI renamed",
               all(name in p for p in ui_entries), str(ui_entries))
         check(f"{name} HP portrait entry renamed",
@@ -275,8 +277,8 @@ def main():
     print("\nsound bank round trips and rebuilds at any length")
     from mvcclone import sound_bank
 
-    real_cmn = Path("/mnt/user-data/uploads/0033_cmn.arc")
-    if real_cmn.is_file():
+    real_cmn = up / "0033_cmn.arc"
+    if have("0033_cmn.arc"):
         for entry in read_arc(real_cmn).entries:
             if entry.data[:4] == b"SBKR":
                 parsed = sound_bank.parse(entry.data)
@@ -309,8 +311,8 @@ def main():
         check(f"a {limit + 1} character name is rejected", True)
 
     print("\nthe srqr is rebuilt too, so it does not pin the limit")
-    real_cmn = Path("/mnt/user-data/uploads/0033_cmn.arc")
-    if real_cmn.is_file():
+    real_cmn = up / "0033_cmn.arc"
+    if have("0033_cmn.arc"):
         for entry in read_arc(real_cmn).entries:
             if entry.data[:4] != b"SRQR":
                 continue
@@ -330,7 +332,6 @@ def main():
     ini_dir.mkdir(parents=True, exist_ok=True)
     (ini_dir / "characters.ini").write_text(
         "[Character1]\nCharacterID=Yun\nBaseCharacter=Ryu\n"
-        # trailing space, exactly as real files have it
         "[Character2]\nCharacterID=Iceman \nBaseCharacter=Spencer\n")
     ids = existing_character_ids(ini_dir / "characters.ini")
     check("ids parsed", set(ids) == {"Yun", "Iceman"}, str(ids))
@@ -344,8 +345,7 @@ def main():
 
     print("\nassist and message tables")
     from mvcclone import csa as csa_mod, msd as msd_mod
-    up = Path("/mnt/user-data/uploads")
-    if (up / "AssistMsg.msd").is_file():
+    if have("AssistMsg.msd", "EndingMsg.msd"):
         for name in ("AssistMsg.msd", "EndingMsg.msd"):
             raw = (up / name).read_bytes()
             table = msd_mod.parse(raw)
@@ -357,7 +357,7 @@ def main():
         check("text survives a round trip",
               msd_mod.decode(msd_mod.encode("Copy Vision")) == "Copy Vision")
 
-    if (up / "AssistDef.csa").is_file():
+    if have("AssistDef.csa"):
         raw = (up / "AssistDef.csa").read_bytes()
         defs = csa_mod.parse(raw)
         check("AssistDef.csa parses", defs is not None)
@@ -384,7 +384,6 @@ def main():
 
     print("\nCharacters.ini is found in the game root")
     from mvcclone.clone import character_list, find_characters_ini
-    # Written from scratch rather than copied, so this runs anywhere.
     sample_ini = ("[Character1]\nCharacterID=Rash\nBaseCharacter=VJoe\n"
                   "SoundID=vjo\nNumColors=8\n"
                   "[Character2]\nCharacterID=KennFist\nBaseCharacter=Ryu\n"
@@ -406,7 +405,7 @@ def main():
           find_characters_ini(nested).is_file())
 
     print("\nassist slots line up with character IDs")
-    if (up / "AssistDef.csa").is_file():
+    if have("AssistDef.csa", "AssistMsg.msd"):
         from mvcclone.clone import ROSTER
         table = csa_mod.parse((up / "AssistDef.csa").read_bytes())
         text = msd_mod.parse((up / "AssistMsg.msd").read_bytes())
@@ -421,7 +420,7 @@ def main():
               max(int(c) for c, _ in ROSTER) == 51)
 
     print("\nBGM streams are named after the CharacterID")
-    if (up / "BGM.stqr").is_file() and (up / "Characters.ini").is_file():
+    if have("BGM.stqr", "Characters.ini"):
         from mvcclone import stqr as stqr_mod
         from mvcclone.clone import character_list as chars
         music = stqr_mod.parse((up / "BGM.stqr").read_bytes())
@@ -438,7 +437,7 @@ def main():
         check("a child does not", "PsylockF" not in leaves)
 
     print("\nBGM is bound by the event, not the stream position")
-    if (up / "BGM.stqr").is_file() and (up / "Characters.ini").is_file():
+    if have("BGM.stqr", "Characters.ini"):
         from mvcclone.clone import bgm_stream_owners
         music = stqr_mod.parse((up / "BGM.stqr").read_bytes())
         home2 = Path(tempfile.mkdtemp())
@@ -467,7 +466,7 @@ def main():
               max(i for i, _ in plan) >= len(short.paths), str(max(i for i, _ in plan)))
 
     print("\nevery assist slot gets a name")
-    if (up / "Characters.ini").is_file():
+    if have("Characters.ini", "AssistDef.csa"):
         from mvcclone.clone import assist_slot_names, CLONE_SLOT_BASE
         home = Path(tempfile.mkdtemp()) / "ULTIMATE MARVEL VS. CAPCOM 3"
         engine = home / "nativePCx64" / "CloneEngine"
@@ -490,7 +489,7 @@ def main():
         check("nothing past the table", max(who) < 161)
 
     print("\nassists edited directly, no ini in the loop")
-    if (up / "AssistDef.csa").is_file():
+    if have("AssistDef.csa", "AssistMsg.msd"):
         defs = csa_mod.parse((up / "AssistDef.csa").read_bytes())
         names = msd_mod.parse((up / "AssistMsg.msd").read_bytes())
         before = len(defs.slots)
@@ -510,8 +509,8 @@ def main():
     from mvcclone import stqr
     from mvcclone.arc import ext_for_hash
 
-    real_voice = Path("/mnt/user-data/uploads/0033_01.arc")
-    if real_voice.is_file():
+    real_voice = up / "0033_01.arc"
+    if have("0033_01.arc"):
         blob = next(e.data for e in read_arc(real_voice).entries
                     if ext_for_hash(e.ext_hash) == "stqr")
         table = stqr.parse(blob)
@@ -592,7 +591,6 @@ def main():
                        padded(r"\IronMan\model", 40))],
              end_game / "nativePCx64/chr/archive/0033_cmn.arc")
     (end_game / "nativePCx64/ui/ending").mkdir(parents=True)
-    # Base characters key it by the two digit ID, so 0033 is ending_33.arc.
     make_arc([ArcEntry(r"ui\gallery\gallery_ending\end_IronMan_BM_HQ_NOMIP",
                        hash_for_ext("tex"), 0, 0, 0, 0, padded(r"\IronMan\page", 40)),
               ArcEntry(r"ui\ending\ending_data\IronMan", hash_for_ext("tex"),
@@ -621,7 +619,6 @@ def main():
     print("\nnames embedded in asset names")
     from mvcclone.rename import rename_components as rc
     embedded = [
-        # (path, base, component-only result, underscore-tier result)
         (r"chr\Storm\model\1p\Storm", "Storm", "NEW", "NEW"),
         (r"chr\Storm\shot\StormSword", "Storm", "StormSword", "StormSword"),
         (r"chr\Storm\shot\LightningStorm", "Storm", "LightningStorm", "LightningStorm"),
@@ -690,7 +687,171 @@ def main():
         r = replace(padded_field, "name", new)
         check(f"padded 'name' -> '{new}' ok={want_ok}", r.ok is want_ok)
 
+    print("\na string holding the name twice gives each one half its padding")
+    from mvcclone.clone import (
+        children_of, install, name_bounds, find_sources as sources_for,
+    )
+    twice = Path(tempfile.mkdtemp()) / "g"
+    (twice / "nativePCx64/chr/archive").mkdir(parents=True)
+    make_arc([ArcEntry(r"chr\IronMan\model\x", hash_for_ext("mod"), 0, 0, 0, 0,
+                       padded(r"\IronMan\model\1p\IronMan", 40))],
+             twice / "nativePCx64/chr/archive/0033_cmn.arc")
+    bounds = name_bounds(CloneSpec(twice, Path(tempfile.mkdtemp()), "0033", BASE, "X"))
+    check("limit is 7 + 14 // 2", bounds.maximum == 14, str(bounds))
+    fits = run(CloneSpec(twice, Path(tempfile.mkdtemp()), "0033", BASE, "A" * 14, ["00"]),
+               log=quiet)
+    check("a 14 character name goes through", fits.ok, str(fits.total_refusals))
+    if fits.ok:
+        body = read_arc(next(a.dest for a in fits.arcs if a.label == "cmn")).entries[0].data
+        check("both names were rewritten", body.count(b"A" * 14) == 2, repr(body))
+    try:
+        run(CloneSpec(twice, Path(tempfile.mkdtemp()), "0033", BASE, "A" * 15, ["00"]),
+            log=quiet)
+        check("a 15 character name is rejected up front", False, "it was accepted")
+    except ValueError:
+        check("a 15 character name is rejected up front", True)
+
+    print("\na packed field pins the name length in both directions")
+    pin = Path(tempfile.mkdtemp()) / "g"
+    (pin / "nativePCx64/chr/archive").mkdir(parents=True)
+    make_arc([ArcEntry(r"chr\IronMan\model\x", hash_for_ext("mod"), 0, 0, 0, 0,
+                       b"\\IronMan\\x\x00" + b"\x79\xf8\x4d\x72")],
+             pin / "nativePCx64/chr/archive/0033_cmn.arc")
+    bounds = name_bounds(CloneSpec(pin, Path(tempfile.mkdtemp()), "0033", BASE, "X"))
+    check("minimum and maximum are both 7",
+          (bounds.minimum, bounds.maximum) == (7, 7), str(bounds))
+    for name, want_ok in (("Bob", False), ("Extremis", False), ("PwrSuit", True)):
+        out = Path(tempfile.mkdtemp())
+        try:
+            ok = run(CloneSpec(pin, out, "0033", BASE, name, ["00"]), log=quiet).ok
+        except ValueError:
+            ok = False
+            check(f"{name} rejected without writing anything", not any(out.rglob("*")))
+        check(f"{name} ({len(name)} chars) ok={want_ok}", ok is want_ok)
+
+    print("\nclone names are checked before anything is written")
+    for bad in ("Pwr_Suit", "Pwr Suit", "9Volt", "Pwr\\Suit", "ÏronMan", "ironman"):
+        out = Path(tempfile.mkdtemp())
+        try:
+            run(CloneSpec(root, out, "0033", BASE, bad, ["00"]), log=quiet)
+            check(f"{bad!r} rejected", False, "it was accepted")
+        except ValueError:
+            check(f"{bad!r} rejected", not any(out.rglob("*")))
+
+    print("\ninstall copies only what the last run staged, and only once")
+    inst = Path(tempfile.mkdtemp()) / "game"
+    shutil.copytree(root, inst)
+    shared = Path(tempfile.mkdtemp())
+    first = run(CloneSpec(inst, shared, "0033", BASE, "PwrSuit", ["00"]), log=quiet)
+    spec2 = CloneSpec(inst, shared, "0033", BASE, "Extremis", ["00"])
+    second = run(spec2, log=quiet)
+    check("both stage", first.ok and second.ok)
+    copied = install(spec2, second, log=quiet)
+    archive = inst / "nativePCx64/chr/archive"
+    check("the earlier staging stayed out of the game",
+          not any("PwrSuit" in p.name for p in copied)
+          and not (archive / "PwrSuit_cmn.arc").exists(),
+          str(sorted(p.name for p in copied)))
+    check("the new clone went in", (archive / "Extremis_cmn.arc").is_file())
+    ini_file = inst / "nativePCx64/characters.ini"
+    check("one block appended",
+          ini_file.read_text().count("CharacterID=Extremis") == 1, ini_file.read_text())
+    check("a timestamped backup was made",
+          any(ini_file.parent.glob("characters.ini.*.bak")))
+    try:
+        install(spec2, second, log=quiet)
+        check("a second install is refused", False, "it went through")
+    except ValueError:
+        check("a second install is refused", True)
+    check("still one block",
+          ini_file.read_text().count("CharacterID=Extremis") == 1, ini_file.read_text())
+    try:
+        run(CloneSpec(inst, Path(tempfile.mkdtemp()), "0033", BASE, "EXTREMIS", ["00"]),
+            log=quiet)
+        check("an installed name is taken whatever its case", False, "it was accepted")
+    except ValueError:
+        check("an installed name is taken whatever its case", True)
+
+    print("\ninstall checks for characters.ini before copying anything")
+    no_ini = Path(tempfile.mkdtemp()) / "game"
+    shutil.copytree(root, no_ini)
+    (no_ini / "nativePCx64/characters.ini").unlink()
+    spec3 = CloneSpec(no_ini, Path(tempfile.mkdtemp()), "0033", BASE, "PwrSuit", ["00"])
+    staged = run(spec3, log=quiet)
+    try:
+        install(spec3, staged, log=quiet)
+        check("a missing characters.ini stops the install", False, "it went through")
+    except FileNotFoundError:
+        check("a missing characters.ini stops the install",
+              not (no_ini / "nativePCx64/chr/archive/PwrSuit_cmn.arc").exists())
+
+    print("\na clone can be the source")
+    srcs = sources_for(inst, "Extremis")
+    check("its archives and voice bank are found",
+          {"cmn", "param", "00", "sound"} <= set(srcs), str(sorted(srcs)))
+    again = run(CloneSpec(inst, Path(tempfile.mkdtemp()), "Extremis", "Extremis",
+                          "Extremo", ["00"]), log=quiet)
+    check("BaseCharacter comes from the source's own entry",
+          "BaseCharacter=IronMan" in again.ini_block, again.ini_block)
+
+    print("\na new SoundID must be free")
+    taken_sid = Path(tempfile.mkdtemp()) / "game"
+    shutil.copytree(root, taken_sid)
+    (taken_sid / "nativePCx64/sound/event/ryu").mkdir(parents=True)
+    (taken_sid / "nativePCx64/characters.ini").write_text(
+        "[Character1]\nCharacterID=Rash\nBaseCharacter=VJoe\nSoundID=vjo\n")
+    for sid, want_ok in (("ryu", False), ("VJO", False), ("pws", True)):
+        try:
+            ok = run(CloneSpec(taken_sid, Path(tempfile.mkdtemp()), "0033", BASE,
+                               "PwrSuit", ["00"], sound_id=sid), log=quiet).ok
+        except ValueError:
+            ok = False
+        check(f"SoundID {sid} ok={want_ok}", ok is want_ok)
+
+    print("\nchildren are spotted")
+    check("Zero has ZeroSh", children_of("Zero") == ["ZeroSh"], str(children_of("Zero")))
+    check("Felicia has two", len(children_of("Felicia")) == 2, str(children_of("Felicia")))
+    check("Iron Man has none", children_of(BASE) == [])
+
+    print("\nmessage tables reuse names and refuse what they cannot hold")
+    table = msd_mod.Msd(version=1, messages=["Shoryuken"])
+    index = table.find_or_add("Hadoken")
+    check("the same name reuses its index",
+          table.find_or_add("Hadoken") == index and len(table.messages) == 2)
+    check("an index reads back", table.get(table.index_of("Shoryuken")) == "Shoryuken")
+    check("out of range reads as empty", table.get(0) == "" and table.get(99) == "")
+    try:
+        table.add("Tab\there")
+        check("a tab is refused", False, "it was added")
+    except ValueError:
+        check("a tab is refused", len(table.messages) == 2)
+    rebuilt = msd_mod.parse(table.build())
+    check("the table still parses", rebuilt is not None and rebuilt.messages == table.messages)
+
+    print("\nuntouched entries are written back exactly as they were")
+    from mvcclone.arc import read_arc_paths
+    plain = chr_dir / "0033_00.arc"
+    copy = Path(tempfile.mkdtemp()) / "copy.arc"
+    write_arc(read_arc(plain), copy)
+    check("read then write is byte for byte", copy.read_bytes() == plain.read_bytes())
+    check("header paths match a full read",
+          read_arc_paths(plain) == [e.path for e in read_arc(plain).entries])
+    raw_file = Path(tempfile.mkdtemp()) / "raw.arc"
+    write_arc(Arc(version=7, entries=[ArcEntry(r"chr\x\y", hash_for_ext("mod"),
+                                               0, 0, 0, 0, b"plain bytes")]),
+              raw_file, compress=False)
+    stored_raw = read_arc(raw_file)
+    check("an uncompressed entry is seen as one", not stored_raw.entries[0].compressed)
+    stored_raw.entries[0].data = b"other plain bytes"
+    write_arc(stored_raw, raw_file)
+    back = read_arc(raw_file).entries[0]
+    check("and stays uncompressed after an edit",
+          back.csize == back.dsize and back.data == b"other plain bytes")
+
     print()
+    if missing_fixtures:
+        print(f"skipped the checks that need {', '.join(sorted(missing_fixtures))}. "
+              f"Set MVC_FIXTURES to a folder holding them.")
     if failures:
         print(f"{len(failures)} failed: {', '.join(failures)}")
         return 1

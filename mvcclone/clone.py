@@ -3,11 +3,13 @@ from __future__ import annotations
 import os
 import re
 import shutil
+import struct
+import time
 from dataclasses import dataclass, field
 from pathlib import Path
 
 from . import sound_bank
-from .arc import Arc, read_arc, write_arc
+from .arc import Arc, read_arc, read_arc_paths, write_arc
 from .rename import (
     Refusal, _field_end, _slack, component_pattern,
     rename_components, replace,
@@ -27,7 +29,6 @@ SOUND_EVENT_CANDIDATES = [
 
 
 def sound_event_dir(game_dir: Path) -> Path:
-    """Relative path of the streamed event audio folder in this install."""
     for candidate in SOUND_EVENT_CANDIDATES:
         if (Path(game_dir) / candidate).is_dir():
             return candidate
@@ -35,7 +36,6 @@ def sound_event_dir(game_dir: Path) -> Path:
 
 
 def sound_archive_dir(game_dir: Path) -> Path:
-    """Relative path of the voice bank folder in this install."""
     for candidate in SOUND_ARCHIVE_CANDIDATES:
         if (Path(game_dir) / candidate).is_dir():
             return candidate
@@ -45,7 +45,6 @@ def sound_archive_dir(game_dir: Path) -> Path:
     return SOUND_ARCHIVE_CANDIDATES[0]
 
 
-# suffix -> content search term, as a format string over {name}
 PASSES = {
     "cmn": "\\{name}",
     "param": "\\{name}",
@@ -59,9 +58,6 @@ SOUND_PASSES = [
     ("{base_sid}_", "{new_sid}_"),                              # iro_vo_en, iro_001e, iro_en
 ]
 
-# The base roster. Display names only; the archives are found by the numeric
-# ID and the codename is still read out of the archive itself, so a wrong
-# label here cannot affect a clone.
 ROSTER = [
     ("0001", "Ryu"),
     ("0002", "Chun-Li"),
@@ -135,7 +131,6 @@ BGM_EVENT_BASE = 138
 
 
 def bgm_stream_plan(hints) -> list[tuple[int, str]]:
-    """(stream index, CharacterID) for every playable character, table or not."""
     if isinstance(hints, (str, Path)):
         hints = [hints]
     playable = [c for c in character_list(find_characters_ini(*hints)) if c[3]]
@@ -148,7 +143,6 @@ def bgm_stream_owners(hints, stream_count: int) -> dict[int, str]:
 
 
 def bgm_stream_index(hints, character: str) -> int:
-    """The stream a character's music occupies, or -1 if not found."""
     for slot, cid in bgm_stream_plan(hints):
         if cid == character:
             return slot
@@ -163,7 +157,6 @@ def bgm_event_index(hints, character: str) -> int:
 
 
 def assist_slot_names(hints, slot_count: int) -> dict[int, str]:
-    """Who owns each assist slot: base roster, then children, then clones."""
     if isinstance(hints, (str, Path)):
         hints = [hints]
     names = {int(cid): label for cid, label in ROSTER}
@@ -177,24 +170,31 @@ SOUND_ID_LENGTH = 3
 
 SOUND_ID_PATTERN = re.compile(r"[\\/]([a-z0-9]{2,5})_vo_", re.IGNORECASE)
 
+NAME_PATTERN = re.compile(r"[A-Za-z][A-Za-z0-9]*\Z")
+SOUND_ID_CHARS = re.compile(r"[A-Za-z0-9]+\Z")
+
+INI_BLOCK_FILE = "characters.ini.append.txt"
+
+
 @dataclass
 class CloneSpec:
     game_dir: Path
     out_dir: Path
-    char_id: str                  # "0033"
-    base_name: str                # "IronMan", case sensitive
-    new_name: str                 # "PwrSuit"
-    costumes: list[str] = field(default_factory=list)   # ["00", "01", ...]
+    char_id: str                  
+    base_name: str                
+    new_name: str                 
+    costumes: list[str] = field(default_factory=list)
     sound_lang: str = "01"
     sound_id: str = ""
     base_sound_id: str = ""
     new_sound_id: str = ""
-    num_colors: int = 0           # 0 derives it from the costume list
+    num_colors: int = 0           
     include_sound: bool = True
     include_ui: bool = True
-    fan_out_ui: bool = False        # duplicate a numbered UI texture across costumes
-    ui_255: bool = False            # also emit a 255 copy of every 99 texture
-    underscore_names: bool = True   # also rename IronMan_l0, n_IronMan_BM_HQ
+    fan_out_ui: bool = False        
+    ui_255: bool = False            
+    underscore_names: bool = True   
+    base_character: str = ""        
 
     def __post_init__(self):
         self.game_dir = Path(self.game_dir)
@@ -212,6 +212,7 @@ class ArcResult:
     content_hits: int
     path_renames: int
     refused: list[Refusal] = field(default_factory=list)
+    pending: Path | None = None   # written beside dest, waiting for run() to commit it
 
 
 @dataclass
@@ -230,8 +231,14 @@ class CloneReport:
         return sum(len(a.refused) for a in self.arcs)
 
 
+@dataclass
+class NameBounds:
+    minimum: int
+    maximum: int
+    reason: str     # what sets the maximum
+
+
 def find_sources(game_dir: Path, char_id: str, sound_lang: str = "01") -> dict[str, Path]:
-    """Locate every archive belonging to a character ID."""
     game_dir = Path(game_dir)
     found: dict[str, Path] = {}
 
@@ -240,9 +247,14 @@ def find_sources(game_dir: Path, char_id: str, sound_lang: str = "01") -> dict[s
         for f in sorted(chr_dir.glob(f"{char_id}_*.arc")):
             found[f.stem.split("_", 1)[1]] = f
 
-    snd = game_dir / sound_archive_dir(game_dir) / f"{char_id}_{sound_lang}.arc"
-    if snd.is_file():
-        found["sound"] = snd
+    sound_dir = game_dir / sound_archive_dir(game_dir)
+    names = [f"{char_id}_{sound_lang}.arc"]
+    if not char_id.isdigit():
+        names.append(f"{char_id}.arc")
+    for name in names:
+        if (sound_dir / name).is_file():
+            found["sound"] = sound_dir / name
+            break
 
     return found
 
@@ -251,6 +263,7 @@ ENDING_DIR = Path("nativePCx64/ui/ending")
 
 
 def find_ending_arc(game_dir: Path, char_id: str, base_name: str = "") -> Path | None:
+    game_dir = Path(game_dir)
     names = []
     if char_id.isdigit():
         names.append(f"ending_{int(char_id):02d}.arc")
@@ -258,21 +271,50 @@ def find_ending_arc(game_dir: Path, char_id: str, base_name: str = "") -> Path |
         names.append(f"ending_{base_name}.arc")
 
     for name in names:
-        for candidate in Path(game_dir).rglob(name):
-            return candidate
+        if (game_dir / ENDING_DIR / name).is_file():
+            return game_dir / ENDING_DIR / name
+    native = game_dir / "nativePCx64"
+    if native.is_dir():
+        for name in names:
+            for candidate in native.rglob(name):
+                return candidate
     return None
 
 
-def detect_base_name(arc: Arc) -> str | None:
+def codename_from_paths(paths: list[str]) -> str | None:
     counts: dict[str, int] = {}
-    for e in arc.entries:
-        parts = re.split(r"[\\/]", e.path)
+    for path in paths:
+        parts = re.split(r"[\\/]", path)
         for i, p in enumerate(parts[:-1]):
             if p.lower() == "chr" and i + 1 < len(parts) - 1:
                 counts[parts[i + 1]] = counts.get(parts[i + 1], 0) + 1
     if not counts:
         return None
     return max(counts, key=counts.get)
+
+
+def detect_base_name(arc: Arc) -> str | None:
+    return codename_from_paths([e.path for e in arc.entries])
+
+
+def vanilla_codenames(game_dir: Path) -> set[str]:
+    names = {label for _cid, label in CHILDREN}
+    chr_dir = Path(game_dir) / CHR_ARCHIVE
+    if not chr_dir.is_dir():
+        return names
+    for f in chr_dir.glob("[0-9][0-9][0-9][0-9]_cmn.arc"):
+        try:
+            name = codename_from_paths(read_arc_paths(f))
+        except (ValueError, OSError, struct.error):
+            continue
+        if name:
+            names.add(name)
+    return names
+
+
+def children_of(base_name: str) -> list[str]:
+    return [label for _cid, label in CHILDREN
+            if label != base_name and label.startswith(base_name)]
 
 
 def kind_for_suffix(suffix: str) -> str:
@@ -307,7 +349,33 @@ def is_sound_entry(entry) -> bool:
     return re.split(r"[\\/]", entry.path)[0].lower() == "sound"
 
 
-def clone_archive(spec: CloneSpec, suffix: str, src: Path, log=print) -> ArcResult:
+def arc_dest(spec: CloneSpec, suffix: str) -> Path:
+    if suffix == "ending":
+        return spec.out_dir / ENDING_DIR / f"ending_{spec.new_name}.arc"
+    if suffix == "sound":
+        return spec.out_dir / sound_archive_dir(spec.game_dir) / f"{spec.new_name}.arc"
+    return spec.out_dir / CHR_ARCHIVE / f"{spec.new_name}_{suffix}.arc"
+
+
+def _write(arc: Arc, dest: Path, final: bool) -> Path | None:
+    if final:
+        write_arc(arc, dest)
+        return None
+    part = dest.with_name(dest.name + ".part")
+    write_arc(arc, part)
+    return part
+
+
+def _log_refusals(src: Path, refused: list[Refusal], log) -> None:
+    log(f"{src.name}: {len(refused)} references would not fit, not writing an output")
+    for r in refused[:5]:
+        log(f"   {r.reason}  {r.context}")
+    if len(refused) > 5:
+        log(f"   and {len(refused) - 5} more")
+
+
+def clone_archive(spec: CloneSpec, suffix: str, src: Path, log=print,
+                  write: bool = True) -> ArcResult:
     kind = kind_for_suffix(suffix)
     term = PASSES[kind]
     arc = read_arc(src)
@@ -380,33 +448,21 @@ def clone_archive(spec: CloneSpec, suffix: str, src: Path, log=print) -> ArcResu
         path_renames += 1
 
     if refused:
-        if all("packed" in r.reason for r in refused):
-            log(f"{src.name}: {len(refused)} refusals, all in the packed sound bank. "
-                f"'{spec.new_name}' is {len(spec.new_name)} characters and "
-                f"'{spec.base_name}' is {len(spec.base_name)}; they have to match "
-                f"for the clone to have sound.")
-        else:
-            log(f"{src.name}: {len(refused)} refusals, not writing an output")
+        _log_refusals(src, refused, log)
         return ArcResult(
             label=suffix, source=src, dest=Path(), entries=len(arc.entries),
             content_hits=content_hits, path_renames=path_renames, refused=refused,
         )
 
-    if suffix == "ending":
-        dest = spec.out_dir / ENDING_DIR / f"ending_{spec.new_name}.arc"
-    elif suffix == "sound":
-        dest_name = f"{spec.new_name}.arc"
-        dest = spec.out_dir / sound_archive_dir(spec.game_dir) / dest_name
-    else:
-        dest = spec.out_dir / CHR_ARCHIVE / f"{spec.new_name}_{suffix}.arc"
-
-    write_arc(arc, dest)
+    dest = arc_dest(spec, suffix)
+    pending = _write(arc, dest, write)
     log(f"{src.name} -> {dest.name}  "
         f"{content_hits} in contents, {path_renames} paths")
 
     return ArcResult(
         label=suffix, source=src, dest=dest, entries=len(arc.entries),
         content_hits=content_hits, path_renames=path_renames, refused=refused,
+        pending=pending,
     )
 
 
@@ -418,7 +474,7 @@ def detect_sound_id(arc: Arc) -> str | None:
     return None
 
 
-def clone_sound(spec: CloneSpec, src: Path, log=print) -> ArcResult:
+def clone_sound(spec: CloneSpec, src: Path, log=print, write: bool = True) -> ArcResult:
     arc = read_arc(src)
     base_sid = spec.base_sound_id or detect_sound_id(arc) or ""
     new_sid = spec.new_sound_id or base_sid
@@ -463,24 +519,45 @@ def clone_sound(spec: CloneSpec, src: Path, log=print) -> ArcResult:
         e.path = renamed
         path_renames += 1
 
-    dest = spec.out_dir / sound_archive_dir(spec.game_dir) / f"{spec.new_name}.arc"
     if refused:
-        log(f"{src.name}: {len(refused)} refusals, voice bank not written")
+        _log_refusals(src, refused, log)
         return ArcResult("sound", src, Path(), len(arc.entries), hits, path_renames, refused)
 
-    write_arc(arc, dest)
+    dest = arc_dest(spec, "sound")
+    pending = _write(arc, dest, write)
     log(f"{src.name} -> {dest.name}  sound ID {base_sid} to {new_sid}, "
         f"{hits} in contents, {path_renames} paths")
-    return ArcResult("sound", src, dest, len(arc.entries), hits, path_renames)
+    return ArcResult("sound", src, dest, len(arc.entries), hits, path_renames,
+                     pending=pending)
 
 
-def max_name_length(spec: CloneSpec, log=print) -> tuple[int, str]:
+def wanted_suffixes(spec: CloneSpec) -> set[str]:
+    wanted = set(spec.costumes) | {"cmn", "param"}
+    if spec.include_sound:
+        wanted.add("sound")
+    return wanted
+
+
+def bound_sources(spec: CloneSpec) -> dict[str, Path]:
     sources = find_sources(spec.game_dir, spec.char_id, spec.sound_lang)
+    if spec.costumes:
+        wanted = wanted_suffixes(spec)
+        sources = {k: v for k, v in sources.items() if k in wanted}
+    elif not spec.include_sound:
+        sources.pop("sound", None)
+    ending = find_ending_arc(spec.game_dir, spec.char_id, spec.base_name)
+    if ending is not None:
+        sources["ending"] = ending
+    return sources
+
+
+def name_bounds(spec: CloneSpec) -> NameBounds:
     base_len = len(spec.base_name)
     content_cap, path_cap = 10**6, 10**6
-    reason = "nothing found"
+    pinned_in = ""
+    pattern = component_pattern(spec.base_name, underscores=spec.underscore_names)
 
-    for suffix, src in sources.items():
+    for suffix, src in bound_sources(spec).items():
         arc = read_arc(src)
         cap = arc.path_len - 1
         for e in arc.entries:
@@ -502,15 +579,87 @@ def max_name_length(spec: CloneSpec, log=print) -> tuple[int, str]:
                     or sound_bank.srqr_rename(e.data, []) is not None):
                 # Rebuilt from scratch, so its strings impose no limit.
                 continue
-            for m in component_pattern(
-                    spec.base_name, underscores=spec.underscore_names).finditer(e.data):
-                room = _slack(e.data, _field_end(e.data, m.end(), 1), 1)
-                content_cap = min(content_cap, base_len + room)
 
-    limit = min(content_cap, path_cap)
+            per_string: dict[int, int] = {}
+            for m in pattern.finditer(e.data):
+                end = _field_end(e.data, m.end(), 1)
+                per_string[end] = per_string.get(end, 0) + 1
+            for end, count in per_string.items():
+                room = _slack(e.data, end, 1)
+                if room == 0:
+                    content_cap = min(content_cap, base_len)
+                    pinned_in = pinned_in or f"{src.name} {e.filename}"
+                else:
+                    content_cap = min(content_cap, base_len + room // count)
+
+    maximum = min(content_cap, path_cap)
+    if pinned_in:
+        return NameBounds(base_len, base_len, f"a packed field in {pinned_in}")
     reason = "the archive path field" if path_cap <= content_cap else "string padding"
-    log(f"longest workable name is {limit} characters, bound by {reason}")
-    return limit, reason
+    return NameBounds(1, maximum, reason)
+
+
+def max_name_length(spec: CloneSpec, log=print) -> tuple[int, str]:
+    bounds = name_bounds(spec)
+    log(f"longest workable name is {bounds.maximum} characters, bound by {bounds.reason}")
+    return bounds.maximum, bounds.reason
+
+
+def check_clone_name(spec: CloneSpec, ini_path: Path) -> None:
+    name = spec.new_name
+    if not NAME_PATTERN.match(name):
+        raise ValueError(
+            f"{name!r} can only use letters and digits, starting with a letter.")
+    low = name.lower()
+    if low == spec.base_name.lower():
+        raise ValueError(f"{name!r} is the base character's own codename.")
+
+    for cid, index in existing_character_ids(ini_path).items():
+        if cid.lower() == low:
+            raise ValueError(
+                f"characters.ini already has CharacterID={cid} at "
+                f"[Character{index}]. Pick a different name.")
+
+    for codename in vanilla_codenames(spec.game_dir):
+        if codename.lower() == low:
+            raise ValueError(
+                f"{name!r} is the codename of a base character ({codename}). "
+                f"Its chr\\{codename}\\ paths would clash. Pick a different name.")
+
+    chr_dir = spec.game_dir / CHR_ARCHIVE
+    if chr_dir.is_dir():
+        for f in chr_dir.glob("*.arc"):
+            if f.name.lower().startswith(low + "_"):
+                raise ValueError(
+                    f"{f.name} is already in chr\\archive, so a {name} is installed "
+                    f"without a characters.ini entry. Remove it or pick a different name.")
+
+
+def check_sound_id(spec: CloneSpec, ini_path: Path) -> None:
+    sid = spec.new_sound_id
+    if not sid:
+        return
+    for _index, cid, _base, other in character_list(ini_path):
+        if other.lower() == sid.lower():
+            raise ValueError(
+                f"SoundID {sid} already belongs to {cid}. Its event audio would "
+                f"be overwritten. Pick a different one.")
+    event_root = spec.game_dir / sound_event_dir(spec.game_dir)
+    if event_root.is_dir():
+        for folder in event_root.iterdir():
+            if folder.is_dir() and folder.name.lower() == sid.lower():
+                raise ValueError(
+                    f"{folder} already exists, so SoundID {sid} is taken. "
+                    f"Pick a different one.")
+
+
+def resolve_base_character(spec: CloneSpec, ini_path: Path) -> str:
+    if spec.base_character:
+        return spec.base_character
+    for _index, cid, base, _sid in character_list(ini_path):
+        if cid.lower() == spec.char_id.lower() and base:
+            return base
+    return spec.base_name
 
 
 def clone_sound_events(spec: CloneSpec, base_sid: str, new_sid: str, log=print
@@ -563,7 +712,6 @@ UI_OUTPUTS = [
 
 
 def ui_sources(game_dir: Path) -> dict[str, tuple[Path | None, bytes]]:
-    """Every ui texture the game has, by leaf name, loose files and archives."""
     game_dir = Path(game_dir)
     found: dict[str, tuple[Path | None, bytes]] = {}
 
@@ -573,12 +721,17 @@ def ui_sources(game_dir: Path) -> dict[str, tuple[Path | None, bytes]]:
             found.setdefault(f.stem, (f, b""))
 
     arcs = sorted(ui_root.rglob("*.arc")) if ui_root.is_dir() else []
-    for pattern in ("mnchs*.arc", "mngame*.arc", "mnmain*.arc"):
-        arcs += [p for p in game_dir.rglob(pattern) if p not in arcs]
+    if not arcs:
+        # Only when the usual folder has nothing, and still not the whole
+        # install, so a backup copy of a menu archive is never picked up.
+        native = game_dir / "nativePCx64"
+        search = native if native.is_dir() else game_dir
+        for pattern in ("mnchs*.arc", "mngame*.arc", "mnmain*.arc"):
+            arcs += [p for p in search.rglob(pattern) if p not in arcs]
     for arc_file in sorted(set(arcs)):
         try:
             arc = read_arc(arc_file)
-        except ValueError:
+        except (ValueError, OSError, struct.error):
             continue
         for e in arc.entries:
             leaf = re.split(r"[\\/]", e.path)[-1]
@@ -587,7 +740,6 @@ def ui_sources(game_dir: Path) -> dict[str, tuple[Path | None, bytes]]:
 
 
 def copy_ui_elements(spec: CloneSpec, log=print) -> tuple[list[Path], list[str]]:
-    """Write the loose textures the readme asks for, and nothing else."""
     written: list[Path] = []
     warnings: list[str] = []
 
@@ -673,7 +825,6 @@ def character_list(ini_path: Path) -> list[tuple[int, str, str, str]]:
 
 
 def existing_character_ids(ini_path: Path) -> dict[str, int]:
-    """CharacterID -> block number, for every entry already in the ini."""
     if not ini_path.is_file():
         return {}
     text = ini_path.read_text(errors="replace")
@@ -690,7 +841,7 @@ def build_ini_block(spec: CloneSpec, index: int) -> str:
     return (
         f"[Character{index}]\n"
         f"CharacterID={spec.new_name}\n"
-        f"BaseCharacter={spec.base_name}\n"
+        f"BaseCharacter={spec.base_character or spec.base_name}\n"
         f"SoundID={spec.sound_id}\n"
         f"NumColors={spec.num_colors}\n"
         f"Child1=\n"
@@ -700,20 +851,11 @@ def build_ini_block(spec: CloneSpec, index: int) -> str:
 def verify_output(report: CloneReport, log=print) -> list[str]:
     problems = []
     for result in report.arcs:
-        if not result.dest or not result.dest.is_file():
+        if result.refused or not result.dest.is_file():
             continue
-
         name = result.dest.name
         if len(name.encode("ascii", "replace")) > 0x3F:
             problems.append(f"{name}: filename is {len(name)} bytes, the buffer holds 63")
-
-        arc = read_arc(result.dest)
-        cap = arc.path_len - 1
-        for e in arc.entries:
-            n = len(e.path.encode("ascii", "replace"))
-            if n > cap:
-                problems.append(f"{name}: internal path is {n} bytes, the field holds {cap}"
-                                f"  {e.path}")
 
     for path in report.files:
         if path.suffix.lower() == ".tex" and len(path.name) > 0x3F:
@@ -724,9 +866,24 @@ def verify_output(report: CloneReport, log=print) -> list[str]:
     return problems
 
 
+def _discard(results: list[ArcResult]) -> None:
+    for result in results:
+        if result.pending is not None:
+            result.pending.unlink(missing_ok=True)
+            result.pending = None
+        if not result.refused:
+            result.dest = Path()
+
+
 def run(spec: CloneSpec, log=print) -> CloneReport:
     report = CloneReport()
     sources = find_sources(spec.game_dir, spec.char_id, spec.sound_lang)
+    if not sources:
+        raise FileNotFoundError(
+            f"no archives for character {spec.char_id} under {spec.game_dir / CHR_ARCHIVE}"
+        )
+    ini_path = find_characters_ini(spec.game_dir)
+    check_clone_name(spec, ini_path)
 
     if not spec.base_sound_id and "sound" in sources:
         spec.base_sound_id = detect_sound_id(read_arc(sources["sound"])) or ""
@@ -734,53 +891,70 @@ def run(spec: CloneSpec, log=print) -> CloneReport:
     if not spec.sound_id:
         spec.sound_id = spec.base_sound_id
 
-    # Three characters exactly. The game breaks on anything longer.
     if spec.sound_id and len(spec.sound_id) != SOUND_ID_LENGTH:
         raise ValueError(
             f"SoundID {spec.sound_id!r} is {len(spec.sound_id)} characters. "
             f"It has to be exactly {SOUND_ID_LENGTH}."
         )
+    if spec.sound_id and not SOUND_ID_CHARS.match(spec.sound_id):
+        raise ValueError(f"SoundID {spec.sound_id!r} can only use letters and digits.")
     if spec.sound_id and spec.base_sound_id and spec.sound_id != spec.base_sound_id:
         spec.new_sound_id = spec.sound_id
         log(f"custom sound ID: {spec.base_sound_id} becomes {spec.sound_id}")
     elif spec.base_sound_id:
         log(f"sound ID {spec.base_sound_id}, shared with the base character")
-    if not sources:
-        raise FileNotFoundError(
-            f"no archives for character {spec.char_id} under {spec.game_dir / CHR_ARCHIVE}"
-        )
-
-    # The name goes inside the archives as well as in characters.ini, and some
-    # resources are loaded by CharacterID, so it cannot be shortened internally.
-    # Stop here rather than emit a half-renamed clone.
-    limit, bound_by = max_name_length(spec, log=lambda _m: None)
-    if len(spec.new_name) > limit:
+    check_sound_id(spec, ini_path)
+    bounds = name_bounds(spec)
+    size = len(spec.new_name)
+    if bounds.minimum == bounds.maximum and size != bounds.maximum:
         raise ValueError(
-            f"{spec.new_name!r} is {len(spec.new_name)} characters. "
-            f"{spec.base_name} allows at most {limit} ({bound_by}). "
+            f"{spec.new_name!r} is {size} characters. {spec.base_name} needs exactly "
+            f"{bounds.maximum} ({bounds.reason}).")
+    if size > bounds.maximum:
+        raise ValueError(
+            f"{spec.new_name!r} is {size} characters. "
+            f"{spec.base_name} allows at most {bounds.maximum} ({bounds.reason}). "
             f"Pick a shorter name."
         )
-    log(f"name limit for {spec.base_name} is {limit} characters ({bound_by})")
+    log(f"name limit for {spec.base_name} is {bounds.maximum} characters ({bounds.reason})")
 
-    wanted = set(spec.costumes) | {"cmn", "param"}
-    if spec.include_sound:
-        wanted.add("sound")
+    spec.base_character = resolve_base_character(spec, ini_path)
+    wanted = wanted_suffixes(spec)
+    try:
+        for suffix, src in sources.items():
+            if suffix not in wanted:
+                continue
+            if suffix == "sound":
+                report.arcs.append(clone_sound(spec, src, log, write=False))
+            else:
+                report.arcs.append(clone_archive(spec, suffix, src, log, write=False))
 
-    for suffix, src in sources.items():
-        if suffix not in wanted:
-            continue
-        if suffix == "sound":
-            result = clone_sound(spec, src, log)
-            report.arcs.append(result)
-            if not result.refused:
-                base_sid = spec.base_sound_id or detect_sound_id(read_arc(src)) or ""
-                new_sid = spec.new_sound_id or base_sid
-                files, warns = clone_sound_events(spec, base_sid, new_sid, log)
-                report.files.extend(files)
-                report.warnings.extend(warns)
-            continue
+        ending = find_ending_arc(spec.game_dir, spec.char_id, spec.base_name)
+        if ending is not None:
+            report.arcs.append(clone_archive(spec, "ending", ending, log, write=False))
+        else:
+            report.warnings.append(
+                f"no ending archive found for {spec.char_id}, so the clone has no "
+                f"arcade ending")
+    except BaseException:
+        _discard(report.arcs)
+        raise
 
-        report.arcs.append(clone_archive(spec, suffix, src, log))
+    if not report.ok:
+        _discard(report.arcs)
+        report.warnings.append("nothing was written, because some references did not fit")
+        return report
+
+    for result in report.arcs:
+        os.replace(result.pending, result.dest)
+        result.pending = None
+
+    sound = next((a for a in report.arcs if a.label == "sound"), None)
+    if sound is not None and spec.base_sound_id:
+        new_sid = spec.new_sound_id or spec.base_sound_id
+        files, warns = clone_sound_events(spec, spec.base_sound_id, new_sid, log)
+        report.files.extend(files)
+        report.warnings.extend(warns)
 
     missing = wanted - set(sources)
     for m in sorted(missing):
@@ -791,32 +965,20 @@ def run(spec: CloneSpec, log=print) -> CloneReport:
         else:
             report.warnings.append(f"{spec.char_id}_{m}.arc not found, skipped")
 
-    ending = find_ending_arc(spec.game_dir, spec.char_id, spec.base_name)
-    if ending is not None:
-        result = clone_archive(spec, "ending", ending, log)
-        report.arcs.append(result)
-    else:
+    kids = children_of(spec.base_name)
+    if kids:
         report.warnings.append(
-            f"no ending archive found for {spec.char_id}, so the clone has no "
-            f"arcade ending")
+            f"{spec.base_name} has a child unit ({', '.join(kids)}). Child1 is left "
+            f"empty and the child is not cloned, so set it by hand if the clone needs it.")
 
     if spec.include_ui:
         written, warns = copy_ui_elements(spec, log)
         report.files.extend(written)
         report.warnings.extend(warns)
 
-    ini_path = find_characters_ini(spec.game_dir)
-    # A duplicate CharacterID silently shadows an installed clone. With dozens
-    # of entries in a real ini that is easy to do and hard to spot afterwards.
-    taken = existing_character_ids(ini_path)
-    if spec.new_name in taken:
-        raise ValueError(
-            f"characters.ini already has CharacterID={spec.new_name} at "
-            f"[Character{taken[spec.new_name]}]. Pick a different name."
-        )
     index = next_character_index(ini_path)
     report.ini_block = build_ini_block(spec, index)
-    block_file = spec.out_dir / "characters.ini.append.txt"
+    block_file = spec.out_dir / INI_BLOCK_FILE
     block_file.parent.mkdir(parents=True, exist_ok=True)
     block_file.write_text(report.ini_block)
     report.files.append(block_file)
@@ -833,30 +995,48 @@ def run(spec: CloneSpec, log=print) -> CloneReport:
     return report
 
 
+def staged_files(spec: CloneSpec, report: CloneReport) -> list[Path]:
+    files = [a.dest for a in report.arcs if not a.refused and a.dest.is_file()]
+    files += [f for f in report.files if f.name != INI_BLOCK_FILE]
+    missing = [f for f in files if not f.is_file()]
+    if missing:
+        raise FileNotFoundError(
+            f"{len(missing)} staged files are gone from the cloning folder, starting "
+            f"with {missing[0]}. Create the clone again.")
+    return files
+
+
 def install(spec: CloneSpec, report: CloneReport, log=print) -> list[Path]:
-    copied = []
-    for root, _, files in os.walk(spec.out_dir):
-        for f in files:
-            src = Path(root) / f
-            rel = src.relative_to(spec.out_dir)
-            if rel.name == "characters.ini.append.txt":
-                continue
-            dest = spec.game_dir / rel
-            dest.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(src, dest)
-            copied.append(dest)
-            log(f"installed {rel}")
+    if not report.ok:
+        raise ValueError("this clone was refused, so there is nothing to install")
 
     ini = find_characters_ini(spec.game_dir)
-    if ini.is_file():
-        backup = ini.with_suffix(".ini.bak")
-        if not backup.exists():
-            shutil.copyfile(ini, backup)
-            log(f"backed up characters.ini to {backup.name}")
-        with ini.open("a") as fh:
-            fh.write("\n" + report.ini_block)
-        log("appended the characters.ini block")
-    else:
-        log("characters.ini not found.")
+    if not ini.is_file():
+        raise FileNotFoundError(
+            f"Characters.ini not found in {spec.game_dir}, the folders above it or "
+            f"nativePCx64. Nothing was installed.")
+    for cid, index in existing_character_ids(ini).items():
+        if cid.lower() == spec.new_name.lower():
+            raise ValueError(
+                f"characters.ini already has CharacterID={cid} at [Character{index}]. "
+                f"Nothing was installed.")
+    files = staged_files(spec, report)
 
+    copied = []
+    for src in files:
+        rel = src.relative_to(spec.out_dir)
+        dest = spec.game_dir / rel
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src, dest)
+        copied.append(dest)
+        log(f"installed {rel.as_posix()}")
+
+    backup = ini.with_name(f"{ini.name}.{time.strftime('%Y%m%d-%H%M%S')}.bak")
+    shutil.copyfile(ini, backup)
+    log(f"backed up {ini.name} to {backup.name}")
+
+    report.ini_block = build_ini_block(spec, next_character_index(ini))
+    with ini.open("a", encoding="utf-8") as fh:
+        fh.write("\n" + report.ini_block)
+    log("appended the characters.ini block")
     return copied

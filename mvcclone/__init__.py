@@ -2,13 +2,19 @@
 
 __version__ = "0.1.0"
 
-from .arc import Arc, ArcEntry, read_arc, unpack, verify_roundtrip, write_arc
-from .clone import CloneSpec, detect_base_name, find_sources, install, run
+from .arc import (
+    Arc, ArcEntry, read_arc, read_arc_paths, unpack, verify_roundtrip, write_arc,
+)
+from .clone import (
+    CloneSpec, NameBounds, detect_base_name, find_sources, install, name_bounds, run,
+)
 from .rename import replace
 from .scan import scan_arc_paths, scan_tree
 
 __all__ = [
-    "Arc", "ArcEntry", "read_arc", "write_arc", "unpack", "verify_roundtrip",
-    "CloneSpec", "run", "install", "find_sources", "detect_base_name",
+    "Arc", "ArcEntry", "read_arc", "read_arc_paths", "write_arc", "unpack",
+    "verify_roundtrip",
+    "CloneSpec", "NameBounds", "run", "install", "find_sources", "detect_base_name",
+    "name_bounds",
     "replace", "scan_tree", "scan_arc_paths",
 ]

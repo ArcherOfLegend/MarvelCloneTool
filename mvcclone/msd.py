@@ -27,7 +27,10 @@ def encode(text: str) -> list[int]:
         if ch == "\n":
             units.append(LINE_BREAK)
             continue
-        units.append(ord(ch) - SHIFT)
+        unit = ord(ch) - SHIFT
+        if not 0 <= unit < LINE_BREAK:
+            raise ValueError(f"{ch!r} cannot go in a message (code {ord(ch):#x})")
+        units.append(unit)
     return units
  
  
@@ -38,8 +41,27 @@ class Msd:
     leading_empty: bool = True
  
     def add(self, text: str) -> int:
+        encode(text)   # refuse it now rather than when the table is built
         self.messages.append(text)
         return len(self.messages) - 1 + (1 if self.leading_empty else 0)
+
+    def index_of(self, text: str) -> int | None:
+        """The index an existing message with this exact text already has."""
+        try:
+            position = self.messages.index(text)
+        except ValueError:
+            return None
+        return position + (1 if self.leading_empty else 0)
+
+    def find_or_add(self, text: str) -> int:
+        found = self.index_of(text)
+        return found if found is not None else self.add(text)
+
+    def get(self, index: int) -> str:
+        position = index - (1 if self.leading_empty else 0)
+        if index <= 0 or not 0 <= position < len(self.messages):
+            return ""
+        return self.messages[position]
  
     def build(self) -> bytes:
         out = bytearray(MAGIC)
