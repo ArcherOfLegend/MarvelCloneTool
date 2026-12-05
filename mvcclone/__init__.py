@@ -1,6 +1,6 @@
 """Clone UMvC3 characters into Clone Engine slots."""
 
-__version__ = "0.1.0"
+__version__ = "1.2.32"
 
 from .arc import (
     Arc, ArcEntry, read_arc, read_arc_paths, unpack, verify_roundtrip, write_arc,

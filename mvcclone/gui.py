@@ -43,7 +43,7 @@ class Job(QThread):
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle(f"Clone Engine character porter {__version__}")
+        self.setWindowTitle(f"Clone Engine Tool {__version__}")
         self.resize(1150, 780)
         self._jobs: list[Job] = []
         self.name_limit = 0
