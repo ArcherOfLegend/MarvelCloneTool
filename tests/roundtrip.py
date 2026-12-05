@@ -465,7 +465,6 @@ def main():
         plan = bgm_stream_plan(home2)
         check("the plan covers characters with no stream",
               max(i for i, _ in plan) >= len(short.paths), str(max(i for i, _ in plan)))
-        target = max(i for i, _ in plan)
 
     print("\nevery assist slot gets a name")
     if (up / "Characters.ini").is_file():

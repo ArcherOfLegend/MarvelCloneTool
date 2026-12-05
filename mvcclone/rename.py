@@ -241,10 +241,3 @@ def replace(
         )
     return result
 
-
-def rename_path(path: str, old: str, new: str, match_case: bool = True) -> str:
-    """Rename inside an ARC internal path. No delimiters, matching the guide's
-    'Find and Replace in All File Names' step."""
-    if match_case:
-        return path.replace(old, new)
-    return re.sub(re.escape(old), new, path, flags=re.IGNORECASE)

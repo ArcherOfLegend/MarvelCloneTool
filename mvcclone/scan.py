@@ -133,17 +133,3 @@ def summarise(hits: list[Hit]) -> dict[str, dict]:
         bucket["files"] = sorted(bucket["files"])
     return out
 
-
-def max_safe_length(hits: list[Hit], source_name: str) -> int:
-    """
-    Longest replacement name that will not require rebuilding any offset table.
-
-    Any TIGHT hit pins you to the original length. Otherwise you are capped by
-    the smallest amount of slack found across padded hits and path fields.
-    """
-    if any(h.room is Room.TIGHT for h in hits):
-        return len(source_name)
-    slacks = [h.slack for h in hits if h.room in (Room.PADDED, Room.PATH_FIELD)]
-    if not slacks:
-        return 0
-    return len(source_name) + min(slacks)

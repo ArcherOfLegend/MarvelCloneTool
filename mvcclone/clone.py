@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 import shutil
 from dataclasses import dataclass, field
@@ -8,7 +9,7 @@ from pathlib import Path
 from . import sound_bank
 from .arc import Arc, read_arc, write_arc
 from .rename import (
-    Refusal, Replacement, _field_end, _slack, component_pattern,
+    Refusal, _field_end, _slack, component_pattern,
     rename_components, replace,
 )
 
@@ -17,7 +18,6 @@ SOUND_ARCHIVE_CANDIDATES = [
     Path("nativePCx64/sound/se/chr/archive"),
     Path("sound/se/chr/archive"),
 ]
-SOUND_ARCHIVE = SOUND_ARCHIVE_CANDIDATES[0]
 
 
 SOUND_EVENT_CANDIDATES = [
@@ -43,8 +43,7 @@ def sound_archive_dir(game_dir: Path) -> Path:
         if hit.is_dir():
             return hit.relative_to(game_dir)
     return SOUND_ARCHIVE_CANDIDATES[0]
-UI_NAME_DIR = Path("nativePCx64/ui/chs/chs_b1p/chs_as_n")
-UI_BODY_DIR = Path("nativePCx64/ui/chs/chs_b1p/chs_body")
+
 
 # suffix -> content search term, as a format string over {name}
 PASSES = {
@@ -87,7 +86,7 @@ ROSTER = [
     ("0021", "Strider Hiryu"),
     ("0022", "Vergil"),
     ("0023", "Naruhodo (Phoenix Wright)"),
-    ("0024", "Red Aremer (Firebrand)"),
+    ("0024", "Red Arremer (Firebrand)"),
     ("0025", "Nemesis"),
     ("0026", "Spider Man"),
     ("0027", "Captain America"),
@@ -109,7 +108,7 @@ ROSTER = [
     ("0043", "Sentinel"),
     ("0044", "X-23"),
     ("0045", "Nova"),
-    ("0046", "Rocket Racoon"),
+    ("0046", "Rocket Raccoon"),
     ("0047", "Ghost Rider"),
     ("0048", "Iron Fist"),
     ("0049", "Dr Strange"),
@@ -163,11 +162,6 @@ def bgm_event_index(hints, character: str) -> int:
     return -1
 
 
-def bgm_event_plan(hints) -> list[tuple[int, str]]:
-    return [(BGM_EVENT_BASE + (slot - BGM_STREAM_BASE), cid)
-            for slot, cid in bgm_stream_plan(hints)]
-
-
 def assist_slot_names(hints, slot_count: int) -> dict[int, str]:
     """Who owns each assist slot: base roster, then children, then clones."""
     if isinstance(hints, (str, Path)):
@@ -182,10 +176,6 @@ def assist_slot_names(hints, slot_count: int) -> dict[int, str]:
 SOUND_ID_LENGTH = 3
 
 SOUND_ID_PATTERN = re.compile(r"[\\/]([a-z0-9]{2,5})_vo_", re.IGNORECASE)
-
-UI_NAME_TEMPLATE = "n_{name}_BM_HQ_NOMIP_typeB_other"
-UI_BODY_TEMPLATE = "b_{name}99_BM_HQ_NOMIP"
-
 
 @dataclass
 class CloneSpec:
@@ -323,7 +313,6 @@ def clone_archive(spec: CloneSpec, suffix: str, src: Path, log=print) -> ArcResu
     arc = read_arc(src)
 
     targets = list(arc.entries)
-    skipped = 0
 
     content_hits = 0
     refused: list[Refusal] = []
@@ -413,9 +402,7 @@ def clone_archive(spec: CloneSpec, suffix: str, src: Path, log=print) -> ArcResu
 
     write_arc(arc, dest)
     log(f"{src.name} -> {dest.name}  "
-        f"{content_hits} in contents, {path_renames} paths"
-        + (f", {skipped} sound entries left on the base character" if skipped else "")
-        + (f", {len(refused)} REFUSED" if refused else ""))
+        f"{content_hits} in contents, {path_renames} paths")
 
     return ArcResult(
         label=suffix, source=src, dest=dest, entries=len(arc.entries),
@@ -495,7 +482,6 @@ def max_name_length(spec: CloneSpec, log=print) -> tuple[int, str]:
 
     for suffix, src in sources.items():
         arc = read_arc(src)
-        term = PASSES[kind_for_suffix(suffix)] or "\\{name}"
         cap = arc.path_len - 1
         for e in arc.entries:
             probe = spec.base_name + "\x01"
@@ -512,13 +498,10 @@ def max_name_length(spec: CloneSpec, log=print) -> tuple[int, str]:
             if hits:
                 fixed = len(e.path) - hits * base_len
                 path_cap = min(path_cap, (cap - fixed) // hits)
-            if term is None:
-                continue
             if (sound_bank.parse(e.data) is not None
                     or sound_bank.srqr_rename(e.data, []) is not None):
                 # Rebuilt from scratch, so its strings impose no limit.
                 continue
-            old_term = term.format(name=spec.base_name)
             for m in component_pattern(
                     spec.base_name, underscores=spec.underscore_names).finditer(e.data):
                 room = _slack(e.data, _field_end(e.data, m.end(), 1), 1)
@@ -528,22 +511,6 @@ def max_name_length(spec: CloneSpec, log=print) -> tuple[int, str]:
     reason = "the archive path field" if path_cap <= content_cap else "string padding"
     log(f"longest workable name is {limit} characters, bound by {reason}")
     return limit, reason
-
-
-def embedded_name_report(spec: CloneSpec) -> list[str]:
-    out = []
-    for suffix, src in find_sources(spec.game_dir, spec.char_id, spec.sound_lang).items():
-        if suffix == "sound":
-            continue
-        for e in read_arc(src).entries:
-            parts = re.split(r"[\\/]", e.path)
-            for part in parts:
-                if spec.base_name in part and part != spec.base_name:
-                    renamed = rename_components(part, spec.base_name, spec.new_name,
-                                                underscores=spec.underscore_names)
-                    verb = "renamed" if renamed != part else "left alone"
-                    out.append(f"{suffix}: {part} -> {verb}")
-    return sorted(set(out))
 
 
 def clone_sound_events(spec: CloneSpec, base_sid: str, new_sid: str, log=print
@@ -574,11 +541,6 @@ def clone_sound_events(spec: CloneSpec, base_sid: str, new_sid: str, log=print
 
     log(f"event audio -> {len(written)} files copied from {base_sid} to {new_sid}")
     return written, warnings
-
-
-def find_ui_arc(game_dir: Path) -> Path | None:
-    hits = list(Path(game_dir).rglob("mnchs_en.arc"))
-    return hits[0] if hits else None
 
 
 UI_NAME_RE_TEMPLATE = r"(?:(?<=^)|(?<=_)){name}(?=_|\d|$)"
@@ -873,7 +835,7 @@ def run(spec: CloneSpec, log=print) -> CloneReport:
 
 def install(spec: CloneSpec, report: CloneReport, log=print) -> list[Path]:
     copied = []
-    for root, _, files in __import__("os").walk(spec.out_dir):
+    for root, _, files in os.walk(spec.out_dir):
         for f in files:
             src = Path(root) / f
             rel = src.relative_to(spec.out_dir)

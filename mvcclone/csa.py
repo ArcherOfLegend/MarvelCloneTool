@@ -2,7 +2,6 @@ from __future__ import annotations
  
 import struct
 from dataclasses import dataclass, field
-from pathlib import Path
  
 MAGIC = b"CSA\x00"
 HEADER_SIZE = 8

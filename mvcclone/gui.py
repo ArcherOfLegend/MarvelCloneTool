@@ -13,12 +13,12 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from . import csa, msd, stqr
+from . import __version__, csa, msd, stqr
 from .arc import read_arc
 from .clone import (
     ROSTER, CloneSpec, assist_slot_names, bgm_stream_index, bgm_stream_owners,
     bgm_stream_plan,
-    character_list, detect_base_name, detect_sound_id, find_characters_ini,
+    detect_base_name, detect_sound_id, find_characters_ini,
     find_sources, install, max_name_length, run,
 )
 
@@ -42,7 +42,7 @@ class Job(QThread):
 class Window(QMainWindow):
     def __init__(self):
         super().__init__()
-        self.setWindowTitle("Clone Engine character porter")
+        self.setWindowTitle(f"Clone Engine character porter {__version__}")
         self.resize(1150, 780)
         self.job: Job | None = None
         self.name_limit = 0
